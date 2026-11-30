@@ -551,6 +551,12 @@ lineages), which rules out reference noise as the explanation.
 
 ## The unresolved contradiction: the flow outscores the exact posterior
 
+> **Resolved.** The cause is the conditioning variable, not the sampler. See
+> *Resolution: the flow conditions on x, the Gibbs posterior is defined on phi*
+> below. The eliminations recorded here all stand; the particle-count hypothesis
+> this section queues was also tested and is negative.
+
+
 On noised lofi at the matching w the Gibbs posterior is the exact Bayes posterior for the
 process that generated the data, so as a proper scoring rule CRPS cannot be beaten by any
 other forecaster in expectation. It is beaten. Scored against theta_true on the 16 gold
@@ -604,3 +610,96 @@ posteriors widen on 0 and 13 but not on the controls, the gold set was particle-
 every flow-vs-SMC number here needs recomputing against the new reference -- including the
 hifi anchor, which has no seed replicates or budget check of its own. If all four are flat,
 the contradiction is conceptual rather than numerical and needs a different line of attack.
+
+## Resolution: the flow conditions on x, the Gibbs posterior is defined on phi
+
+The amortization claim -- train NPE on sims noised at w and the Bayes-optimal conditional
+is exactly the Gibbs posterior -- holds only when the network's conditioning variable is
+phi. `noisy_obs` draws `randn(B, NW*k + 4)` = 180 numbers and maps them into wave space
+through `Bn`, so the injected noise lies entirely inside span(Q): projected onto an
+orthonormal basis for that span, the off-subspace fraction of `x_noised - x_clean` is
+**1.04e-13**. The remaining ~628 wave dimensions carry theta with no noise added at all
+(off-subspace signal/noise sd ratio 1.7e5, and identical ridge fits on clean and noised
+features). Every run in this project uses `--cond-mode encoder`, i.e. conditions on all
+809 dimensions, so its Bayes-optimal conditional is `p(theta | x_tilde)` -- strictly
+sharper than the phi-Gibbs posterior wherever the discarded complement is informative.
+That is why the encoder arms outscore the exact sampler without either being buggy, and
+why they still pass SBC: they are correctly calibrated for a different, sharper target.
+
+Three independent confirmations:
+
+- **The phi-conditioned arm never beats the SMC.** `phicond400` (bounded-nsf, sn-ceiling
+  2.0, bit-identical metric to the baseline -- a one-flag A/B against `bnsf400`) scores
+  dCRPS -0.086 +/- 0.028 at ep200 and -0.078 +/- 0.028 at ep400 against the gold SMC,
+  approaching from below. At matched ep400 the encoder twin sits at -0.004 +/- 0.012 and
+  nolip ep1600 at +0.104 +/- 0.017.
+- **The information gap is 2.64 nats.** Train NLL at ep400: phicond 28.92, encoder c2
+  26.28, nolip (ceiling 10) 23.81. Same noise model, same target density, same
+  architecture and ceiling for the first two, so the 2.64 is the conditioning alone --
+  comparable to the 2.47 that the ceiling itself costs.
+- **Particle count was never the issue.** The ladder at N=1536 (gold sweeps, everything
+  else held) on case 0 lifted surviving lineages 85 -> 351 and moved the posterior less
+  than reseeding does: width ratio 1.029 against the seed replicate's 1.035, CRPS skill
+  +0.127 against gold +0.134, s1 +0.136 and budget-x2 +0.126. The flow sits at 0.750 and
+  +0.329. The remaining ladder cases were cancelled as redundant.
+
+**phi-conditioning is not a robustness lever, at least on this metric.** Evaluated across
+all three levels at per-level w, `phicond400` is worse than its encoder twin nearly
+everywhere (ep400, CRPS skill: lofi +0.375 vs +0.403, hifi +0.190 vs +0.214, strong +0.128
+vs +0.142). The only win is strong IS (-0.170 vs -0.206) and it does not replicate at
+ep200. Crucially the gap is the same size on lofi and hifi (0.028 and 0.024), so the
+discarded information **transfers** rather than being lofi-manifold structure that misleads
+under misspecification -- which kills the hypothesis that high-capacity arms degrade on
+hifi by over-reading a lofi-specific channel. That degradation is still unexplained.
+
+**The metric barely changes which directions phi keeps.** Principal angles between the
+baseline (ell 26.13, k_t 44, d_eff 180) and hifi-calibrated (ell 30.86, k_t 38, d_eff 156)
+retained subspaces are at most 0.48 degrees, overlap 1.0000: the hifi subspace is contained
+in the baseline's, just truncated 24 dimensions earlier. So a hifi-calibrated phi discards
+everything the real-calibrated one does plus 24 more. What the metric does change is the
+Mahalanobis geometry within the subspace, w_hat, and hence the training window.
+
+**w-conditioning works but under-responds, worst at the window edges.** Sweeping w with the
+Laplace target (whose w-dependence is exact given J, unlike its absolute level):
+flow/target rises monotonically from 1.039 at w=1.03 to 1.280 at w=75 for phicond400, and
+1.015 to 1.225 for the encoder twin -- the flow contracts 24% where the target contracts
+38%. Both are best matched around w = 2-7.5. The hifi deployment w of 1.033 sits in the
+bottom 6.8% of the baseline window, where phicond reads 1.127 on MED_inf. phicond is wider
+than the encoder arm at every w, which is the expected signature of conditioning on less.
+
+**Two infrastructure repairs.** `refine_w_hifi.py` carried a stale `assert d_eff == 180`
+from when only one metric existed (d_eff is a variable everywhere downstream), and its
+`calib_w_sets` artifacts are gone from disk on both machines -- a past cleanup propagated
+through the two-way results sync. `w_truth_anchored.py` replaces it, reading the test
+manifest directly and simulating at theta_true through the SMC's own forward path; on the
+baseline metric it brackets the known W_PER_SET entries (1.1197 / 0.9704 against 1.033;
+0.6052 / 0.5245 against 0.565). Note the residual distribution is strongly right-skewed
+(mean 160.8, median 28.0 on hifi_v2), so the mean needs several hundred cases to stabilise.
+
+Also worth recording: `W_PER_SET` is a single global table anchored under the *baseline*
+metric, and `eval_pretrained_lofihifi.py` applies it to every arm regardless of the metric
+that arm trained under. The v2realcal and v2strongcal evaluations were therefore tempered
+at 1.033/0.565 when their own metrics imply different values -- a second confound on top of
+the sn-ceiling one already noted.
+
+### Queued: does capacity help phi-conditioning, and does the hifi metric?
+
+phi-conditioning is information-bounded: given phi, the Gibbs posterior *is* the
+Bayes-optimal conditional, so the SMC is a hard ceiling and extra capacity can only move
+the flow toward it -- there is no mechanism to overshoot, unlike the encoder arms.
+`phicond400` is visibly limited (train NLL still falling 0.38/100ep, 0.078 below the SMC,
+closing at 0.008 per 200 epochs), so both new runs use sn-ceiling 10.
+
+- **A** `exp-gibbs-phicond-c10_nestedsim-lofi_cvdannsbi-bnsf800` -- real metric via
+  `--metric-dir`, ceiling 10. Against `phicond400` this isolates the ceiling.
+- **B** `exp-gibbs-v2realcal-phicond-c10_nestedsim-lofi_cvdannsbi-bnsf800` -- hifi metric,
+  ceiling 10. Against A this isolates the metric.
+
+Both from scratch, `--cond-mode phi --n-sims 980000 --max-epochs 800`. The window follows
+each metric ([0.755, 75.5] for A, [0.186, 18.63] for B) because that is how each would be
+deployed; B therefore also moves its deployment w from the 7th percentile of the window to
+the 40th, and given the edge behaviour above that alone could produce a win. A post-hoc
+w-sweep on B separates the two at no training cost.
+
+Still owed: an SMC under the hifi-calibrated metric. Every SMC run to date uses the
+baseline metric, so B currently has no exact reference to be judged against.
