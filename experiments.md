@@ -300,7 +300,14 @@ on `(fn, zeta)` and HR -- not negligible. But `calibrate_lowpass` puts the real 
 closest to *unfiltered* hifi, so a perturbation that size would move the benchmark away
 from the reals. Both results agree: do not add the layer.
 
-## The Laplace width diagnostic: the flows that degrade have overshot the target
+## The Laplace width diagnostic: rho, and what it does and does not measure
+
+> **Superseded in part.** This section's conclusion -- that the arms which degrade
+> on hifi have overshot the Gibbs target -- did not survive a direct comparison
+> against the gold SMC and against SBC. See *The overshoot reading does not
+> survive* below. What stands is the ordering rho induces and its correlation with
+> hifi IS; what falls is the interpretation of rho < 1 as over-sharpening.
+
 
 Every score we had measures the flow against data. None of them answers whether the flow
 has reached the Gibbs posterior it was *trained* to target, and that distinction carries
@@ -492,3 +499,108 @@ per-epoch step sd of 0.207; 332 of 799 steps go up). Validation NLL and lofi sco
 monotone while hifi degrades, so no likelihood-based rule can detect the turn. Validation
 NLL is also **not comparable across arms**, since each trains against a different noise
 model and so a different target density.
+
+## The overshoot reading does not survive: what the gold SMC actually says
+
+`rho` was introduced as flow width over *Laplace* width, with the exact posterior's
+position on that scale inferred separately from an SMC-vs-Laplace comparison. Reading
+`rho < 1` as over-sharpening therefore chains two steps through a linearisation already
+known to disagree with the sampler by 2-4x on AVD and Tmax_a. Replacing that chain with a
+direct flow-vs-SMC comparison, on the 16 gold cases and the bit-identical noised
+observations the gold campaign conditioned on, changes the conclusion.
+
+**The widths are much closer to exact than `rho` suggested.** Median flow/SMC over the
+informative parameters: c2 ep800 1.062, nolip ep400 1.041, ep800 1.031, ep1600 0.982. On
+the `rho` scale nolip ep1600 reads 0.809 against an inferred exact band of 0.915-0.937 --
+nearly 20% sharp. Measured against the sampler it is 1.8% *wider* than exact at the
+median. The absolute level of the Laplace target is not reliable enough to carry that
+inference.
+
+**No arm is over-dispersed or over-confident by SBC.** 500 noised lofi cases, flow samples
+only, no sampler in the loop. Outer-two-decile rank mass (0.200 if calibrated): c2 ep800
+0.194, nolip ep400 0.200, ep800 0.186, ep1600 0.198; rank sds 0.2843-0.2892 against
+0.2887. A too-sharp posterior pushes theta_true into the tails and drives outer mass well
+above 0.2. Nothing does. nolip ep1600's six BH-surviving KS failures are a ~0.2 sigma
+*location* bias on Rap, Emax_RV, Eap and tau, with outer mass at nominal -- a different
+defect from the one `rho` was being read as.
+
+**What is real is a per-case width error that SBC cannot see.** SBC averages over cases, so
+a flow that is too sharp on some and too wide on others gives a uniform rank histogram
+while being wrong on every individual patient. The across-case spread (p90-p10) of the
+per-case width ratio, against a gold seed-to-seed and budget-x2 floor of 0.03-0.05:
+
+| epoch | c2 spread | c2 worst case | nolip spread | nolip worst case |
+|---|---|---|---|---|
+| 100 | 0.278 | 1.055 | 0.229 | 1.037 |
+| 400 | 0.110 | 1.020 | 0.152 | 0.950 |
+| 800 | 0.120 | 1.004 | 0.118 | 0.759 |
+| 1600 | -- | -- | 0.275 | 0.642 |
+
+Both lineages improve to ~0.11 by ep300-400; c2 holds there to ep800 and its worst case
+never drops below 1.004, while nolip's worst case falls monotonically to 0.642. The
+failure is one-sided -- nolip's p90 stays at 1.03-1.11 throughout, so it never becomes too
+wide, only too sharp on specific cases. Neither arm reaches the sampler floor, so both
+carry real conditional miscalibration; the ceiling buys stability in it, not absence of it.
+c2's median plateaus at 1.066, i.e. it stalls 6.6% wide rather than converging.
+
+The per-case pattern is **shared between the arms** (Spearman +0.632 on the per-case
+ratios): cases 6, 13, 0 and 9 are nolip's four sharpest *and* c2's four least-wide. So it
+is a reproducible property of those cases that capacity amplifies, not per-case noise.
+Those four also have among the *best* ancestral diversity in the gold set (50, 59, 85, 41
+lineages), which rules out reference noise as the explanation.
+
+## The unresolved contradiction: the flow outscores the exact posterior
+
+On noised lofi at the matching w the Gibbs posterior is the exact Bayes posterior for the
+process that generated the data, so as a proper scoring rule CRPS cannot be beaten by any
+other forecaster in expectation. It is beaten. Scored against theta_true on the 16 gold
+cases, with paired jackknife se:
+
+| arm | CRPS skill | IS skill | dCRPS vs SMC |
+|---|---|---|---|
+| SMC (exact) | +0.342 | +0.267 | -- |
+| c2 ep800 | +0.335 | +0.273 | -0.007 +/- 0.014 |
+| nolip ep400 | +0.338 | +0.278 | -0.004 +/- 0.012 |
+| nolip ep800 | +0.397 | +0.327 | +0.055 +/- 0.014 |
+| nolip ep1600 | +0.446 | +0.352 | **+0.104 +/- 0.017** |
+
+Two arms land exactly on the sampler and two beat it, so it is not a blanket offset.
+Dropping the four anomalous cases *shrinks* the gap to +0.084 +/- 0.018, so it is not a
+selection artifact either.
+
+Eliminated as explanations, each by direct measurement:
+
+- **estimator bias** -- weight ESS is 373/384, the (1 - sum w^2) correction moves SMC CRPS
+  by 0.0002, and thinning the flow to 25-384 draws under the fair estimator leaves its
+  score flat;
+- **phi mismatch** -- the trainer's `phi_from_z` and the SMC's `phi_raw` agree to 8e-07
+  relative on the same noised observation;
+- **noise covariance** -- mean ||dphi||^2 is 23.871 against the target d_eff/w = 23.829
+  (ratio 1.0018), every wave block and scalar within 8%;
+- **annealing stopped short** -- `w_achieved / w_target` is exactly 1.0000 on all 32 gold
+  and x2 runs, all flagged converged;
+- **simulator drift** -- phi of the SMC's forward model at theta_true reproduces the stored
+  clean observation to ||dphi||^2 = 0.0000 on five cases;
+- **prior mismatch** -- training theta are uniform on the box in unit coordinates, 0 of 24
+  parameters rejecting at p < 1e-3, so the flow's implicit prior matches the SMC's.
+
+Two false alarms along the way, both measurement errors on our side and neither real:
+feeding raw SV to `phi_raw` where the SMC's loader passes `log SV` (the artifact stores
+raw, `load_obs_artifact` takes the log, and `make_noised_obs` perturbs SV multiplicatively
+so the noise is additive in log space), and reading the resulting normalise/unnormalise
+round trip as a unit mismatch.
+
+**The one axis never tested is particle count.** The budget-doubling check varied sweeps
+(n_mcmc 300 -> 600) with `n_particles` at 384 in *both* arms, and ancestral diversity that
+collapses during early annealing cannot be rebuilt by more sweeps -- the gold runs end with
+a median of 30 surviving lineages of 384. The single 1200-particle run used 50 sweeps and
+its two seeds disagree by +/-0.05 in CRPS skill, so it carries no power.
+
+Queued: `run_particle_ladder.sh`, n_particles 1536 at the gold n_mcmc 300, cases 0 and 13
+(flow much sharper than SMC, 0.769 and 0.751, on the best-diversity cases) and 8 and 12
+(controls where the two agree, 1.015 and 0.982), everything else copied from the gold
+settings so N is the only moving part. If the SMC's CRPS climbs toward the flow's and its
+posteriors widen on 0 and 13 but not on the controls, the gold set was particle-limited and
+every flow-vs-SMC number here needs recomputing against the new reference -- including the
+hifi anchor, which has no seed replicates or budget check of its own. If all four are flat,
+the contradiction is conceptual rather than numerical and needs a different line of attack.
