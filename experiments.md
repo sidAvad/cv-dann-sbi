@@ -703,3 +703,264 @@ w-sweep on B separates the two at no training cost.
 
 Still owed: an SMC under the hifi-calibrated metric. Every SMC run to date uses the
 baseline metric, so B currently has no exact reference to be judged against.
+
+## The two metrics define the same target once w is re-anchored
+
+The hifi-calibrated metric was built on the premise that calibrating against the level you
+are scored on gives a better Gibbs posterior. Run to convergence under both metrics on the
+same hifi_v2_test observations, each at its own truth-anchored w, it does not:
+
+```
+paired on the 11 cases both campaigns had finished   CRPS     skill      IS95    skill   width
+A  real-cal metric  d_eff 180, w 1.033              0.1287   +0.198    0.8700  +0.094   0.7733
+B  hifi-cal metric  d_eff 156, w 0.6286             0.1304   +0.187    0.9016  +0.061   0.7849
+paired difference (B - A)   dCRPS +0.00172 +/- 0.00119 (1.4 sig)   dIS +0.0316 +/- 0.0464
+```
+
+The IS difference flips sign when case 4 is dropped (-0.0136 +/- 0.0117), 4/11 cases favour
+B on CRPS, and the whole effect is ~1% of the score. The informative number is the **width
+ratio of 1.0150**: the metric changed substantially -- ell 26.13 -> 30.86, 44 modes -> 38,
+d_eff 180 -> 156 -- and re-anchoring w from 1.033 to 0.6286 put the posterior back within
+1.5%. That is the truth-anchored w calibration working as its definition requires, since
+`E||r||^2_M = d_eff/w` ties w to M and both sides move together.
+
+Why the metrics are so nearly equivalent is visible in their spectra. Both are
+trace-normalised to the same total (200.92 via `c = d_eff/tr`), so `||r||^2_M` is in
+comparable units across them, and both truncate at the same condition number (~1e4). They
+differ in *scale* -- `mean_resid_sq_M` 23.83 against real patients vs 83.75 against
+hifi_v2, a 3.5x larger residual -- and barely in orientation (max principal angle 0.48
+degrees, recorded above). Scale is exactly what w absorbs.
+
+**The 6 extra modes the baseline keeps are not a free lunch.** They hold **0.022% of the
+trace but 825 of 1586 = 52% of sum(1/lambda)**: half of A's total likelihood weight sits in
+directions carrying one four-thousandth of the metric's variance. They are the
+worst-conditioned and most poorly estimated part of an empirically bootstrapped kernel, and
+the Gibbs likelihood amplifies each by `1/lambda` of 60-170. "More retained modes" is as
+likely to hurt as help.
+
+**Truth-anchoring is what removed the matched metric's advantage.** The hifi metric's real
+benefit is that its *own fitted* w_hat is less wrong on hifi data: 1.8626 against a
+truth-anchored 0.6286 is 3.0x over-sharp, where the baseline's 7.5539 against 0.981 is
+7.7x. Hand both arms the truth-anchored w and that 2.6x asymmetry is designed out of the
+experiment. The end-to-end comparison at each wing's own w_hat was specified
+(`run_hifi_smc_fittedw.sh`) but not run.
+
+**Importance reweighting cannot substitute for re-running.** The particles carry `r2_final`,
+so `w_new = w_old * exp(-dw/2 * r2)` is exact -- but degenerate at these dw. Measured ESS
+out of 384: arm A (1.033 -> 7.5539) **1.0 to 8.0**, median 2.3; arm B (0.6286 -> 1.8626)
+1.5 to 97, median 19. A single jump has no mechanism to move particles, only to discard
+them, and the targets differ by 7.3x and 3.0x in `E[r2] = d_eff/w`.
+
+**Case 4 is misspecified, not under-sampled.** Its `r2` floor is 130 against every other
+case's 0.7-19, and logZ -103 against -7 to -37. Any arm whose target implies
+`E[r2] = d_eff/w` below 130 is asking for something the lofi simulator cannot produce for
+that observation. It should be excluded from fitted-w comparisons on principle.
+
+## The temperature, not the metric: matched-w comparison
+
+Evaluating each arm at its own w convention makes the lofi axis meaningless. lofi_test
+observations are clean `f(theta)`, so there is no misspecification to anchor against and
+the convention is each metric's own w_hat -- 7.5539 for A, 1.8626 for B. On a well-specified
+problem a sharper target is simply more informative about theta_true, so the arm handed the
+larger w wins for no modelling reason. Sweeping A's lofi w at ep500 confirms it is pure w:
+
+```
+w          1.0     1.8626    3.0      5.0     7.5539
+A lofi    +0.209   +0.246   +0.277   +0.311   +0.338      (B at its own 1.8626: +0.269)
+```
+
+At B's temperature A scores +0.246 against B's +0.269 -- the advantage does not merely
+vanish, it **reverses**. Matching on raw w is the right matching because both metrics carry
+the same normalised trace.
+
+At matched w (ep500, 16 gold cases) B is ahead at every grid point on both axes:
+
+```
+hifi CRPS skill    w=1     w=2     w=4     w=8     w=16
+A  real-cal      +0.166  +0.189  +0.201  +0.204  +0.202
+B  hifi-cal      +0.181  +0.202  +0.212  +0.221  +0.217
+B - A            +0.015  +0.013  +0.011  +0.017  +0.015
+```
+
+Stable at ~+0.014, and B's d_eff is *smaller*, so at equal w its likelihood sums 156
+coordinates to A's 180 and its target is nominally the broader one -- it wins despite that.
+But the paired per-case test is only **-1.1 sigma pooled** (dCRPS -0.00227 +/- 0.00205,
+9/16 cases favour B), and the five w values are the same 16 cases re-scored, not five
+independent confirmations. Direction, not proof.
+
+This also reconciles the two results: truth-anchoring gives A the sharper temperature
+(1.033 vs 0.6286), worth about +0.018 to B's score when removed (B reads +0.163 at 0.6286
+and +0.181 at w=1), which almost exactly cancels B's intrinsic +0.015. Hence the null in
+the first comparison.
+
+**CRPS and IS95 want opposite temperatures, and CRPS is not a calibration metric.** Across
+the same sweep, hifi CRPS skill climbs to a peak near w=8 while IS crosses zero by w=4 and
+reaches -0.3 by w=16, with cov95 draining 0.943 -> 0.888 (A) and 0.951 -> 0.878 (B). Scored
+against a point theta_true, CRPS rewards sharpness well past the calibrated temperature;
+IS, which penalises the truth falling outside the interval, peaks at w~1 where the
+truth-anchored values sit. Any ranking read off CRPS alone at a swept w is measuring
+sharpness.
+
+**The training w window matters for encoder arms and not, apparently, for phi arms.** A
+window-only control (same real-cal metric, same ceiling 2, same encoder, ep500; only the
+window differs) costs ~0.018 of hifi CRPS skill for a 2.52x downshift, consistently at every
+w:
+
+```
+hifi CRPS skill             w=1     w=2     w=4     w=8     w=16
+bnsf800   window [0.755, 75.5]   +0.195  +0.207  +0.203  +0.199  +0.197
+w03to30   window [0.300, 30.0]   +0.182  +0.189  +0.187  +0.179  +0.172
+```
+
+Scaling that slope (~0.0195 per e-fold) to the 4.06x mismatch between the two metrics'
+windows predicts ~0.027, about 40% of the 0.069 gap between the two *encoder* arms. The phi
+arms carry the **identical** 4.06x window mismatch (the window is always w_hat/10 to
+10*w_hat) yet separate by only 0.015, and show no crossover as the coverage advantage
+reverses end to end -- at w=1 the grid point sits at the 6th percentile of A's window and
+the 37th of B's, at w=16 at the 66th and the 97th, and the gap stays flat. That is what
+explicit w-conditioning predicts: the population objective is a p(w)-weighted average of
+per-w KL terms, each of which can be driven to zero independently, so the window reweights
+emphasis rather than moving the argmin. The exception that survives is finite capacity
+shared across w via the 16-dim embedding; no phi window control exists to bound it.
+
+**The spectral-norm ceiling is the largest lever measured.** Same metric, same window, same
+conditioning, same flow, both resumed from their own 400-epoch predecessor and read at
+ep500 -- only `--sn-ceiling` differs:
+
+```
+ceiling 10 - ceiling 2    w=1     w=2     w=4     w=8     w=16
+  dCRPS skill           +0.031  +0.025  +0.037  +0.046  +0.043    mean +0.036
+  dIS95  skill          +0.009  -0.009  -0.024  -0.001  +0.006    mean -0.004
+  dcov95                -0.008  -0.016  -0.016  -0.013  -0.013
+  dwidth95              -0.050  -0.047  -0.045  -0.046  -0.043
+```
+
++0.036 CRPS at unchanged IS and ~1.3pp of coverage is earned sharpness, not overclaiming.
+And it is the same side channel: the ceiling-10 arm is the one that **exceeds** the exact
+Gibbs target (+0.226 to +0.245 vs +0.221) while the ceiling-2 arm stays **below** it (+0.195
+to +0.207). The constraint is capping how much of the noiseless 629-dim complement the
+encoder can amplify. Tighten it and the model stays honest to the phi-defined target.
+
+Unexplained: encoder + hifi-cal is the worst of the 2x2 (+0.161 to +0.171), ~0.069 below
+encoder + real-cal, of which the window accounts for ~0.027. The naive side-channel account
+predicts the reverse, since d_eff 156 leaves *more* noiseless dimensions (653 vs 629).
+
+## Per-case w spans four orders of magnitude, and the scalar is its harmonic mean
+
+`percase_w_theta.npz` (1000 benchmark cases, d_eff 156) holds the theta-paired per-case
+`w_i = d_eff / ||r_i||^2_M`. The aggregate we temper everything at is
+`d_eff / mean(r2)`, which is **exactly the harmonic mean** of those -- dominated by the
+smallest values, i.e. by the cases the lofi simulator fits worst.
+
+```
+hifi_v2_test, n=1000        harm     geo      p5      p25     med     p75      p95   max/min
+truth-anchored (theta)     0.3175  1.2266  0.0765  0.4702  1.4543  3.4055  12.5688   12,697
+nearest-neighbour          0.6965  3.2089  0.1777  1.2398  3.6895  9.8192  32.8183
+binned / per-bin w         1.0151  1.3568  0.5349  0.5349  1.2963  3.8025   3.8025
+```
+
+The scalar sits near the **30th percentile**: ~70% of cases are tempered softer than their
+own truth-anchored w, some by a factor of ten, and this is systematic rather than noise.
+The median case wants a target 4.6x sharper than it is given. Three consequences:
+
+- The spread across reasonable summaries of the same distribution is a factor of ten (harm
+  0.32, geo 1.23, med 1.45, arithmetic mean 3.29). Which one "the truth-anchored w" means
+  is a choice, not a measurement, and the 0.98 / 1.03 / 1.12 disagreement recorded earlier
+  for the baseline metric is this heavy tail, not an error.
+- Per-bin w is nearly degenerate: three distinct values on the realistic level
+  (p5 = p25 = 0.535, p75 = p95 = 3.80), spread a factor of 7 where the truth spans 164. It
+  reproduces the aggregate while discarding the heterogeneity it exists to capture.
+- NN is the truth distribution shifted right by a near-constant log offset (median 3.69 vs
+  1.45, geo 3.21 vs 1.23, both ~2.6x). A constant multiplicative correction would fix the
+  whole distribution, not just its mean -- a better outcome than the aggregate bias numbers
+  alone suggested.
+
+This also partly re-reads the common-w sweep: sharpening from 0.63 toward w = 2-4 moves
+most cases **toward** their own correct temperature, so not all of the CRPS gain there is
+unearned. Past w~4 the IS collapse says it stops being earned.
+
+## The phi arms converge in NLL by ep800, but not to the Gibbs posterior
+
+Fitting the val curves (A and B are the first runs in this project to log `val_nll`):
+
+```
+                asymptote   predicted ep800   left after ep800    tau
+A  exponential    29.7387       29.7652         0.027 nats       162 ep
+A  power law      29.2620       29.6861         0.424 nats
+B  exponential    34.3738       34.3877         0.014 nats       155 ep
+B  power law      34.1044       34.3378         0.233 nats
+```
+
+The measured slope decays geometrically (A -0.147 -> -0.098 -> -0.057 per 100ep over
+ep400-660, implying tau ~209; B -0.091 -> -0.049 -> -0.016, tau ~115), consistent with the
+exponential fit. The power law is not excluded and disagrees by ~0.4 nats about where the
+floor is; 657 epochs cannot separate them.
+
+**But val NLL is the wrong convergence criterion.** At w=1, the only temperature with a
+measured exact ceiling, A moves +0.00125/100ep (ep100-500) and +0.001/100ep (ep500-600)
+against a 0.054 gap -- roughly 5,000 more epochs at a rate that is still falling. ep800
+gives a converged optimiser, not a converged approximation of the Gibbs posterior. The
+residual is amortization, not under-training, so letting these two run longer will not
+settle whether phi arms converge to Gibbs.
+
+**Capacity is contraindicated by the generalisation gap.** It widens monotonically and
+dominates what is left of training:
+
+```
+              gap ep100   ep400    ep660     train rate    val rate    memorised
+A real-cal      0.583     1.164    1.458    -0.151/100ep  -0.057/100ep    62%
+B hifi-cal      0.471     0.916    1.153    -0.100/100ep  -0.016/100ep    84%
+```
+
+Final curves, all four arms (`plot_train_val_curves.py`): A train 28.323 / val 29.781, B
+33.247 / 34.403, encoder bnsf lip train 24.500 (no val logged), encoder nolip train 15.986 /
+val 17.563 at ep1600, gap 1.578 and still rising. The ~12-nat offset between nolip and
+phicond A is the conditioning, not the optimisation.
+
+**What the gap does and does not show.** Train NLL is computed on training pairs with
+*fresh noise*; val on held-out pairs. The only difference is whether the model has seen that
+(theta, x) pair, so the gap measures pair **recognition**, and noise augmentation does not
+prevent it: w is log-uniform over a 100x range, and at the top of the window the implied
+residual is `d_eff/w` = 2.4 against 238 at the bottom, small enough that phi nearly
+identifies the sim. For the encoder arms the noise does not obscure identity at all, since
+629 of 809 dimensions are noiseless.
+
+A **separate** pathology is invisible in this gap and is a candidate for the irreducible
+ceiling gap: theta is drawn once per sim and never resampled, so the posterior's shape is
+learned from the training theta's lying in the likelihood-compatible region. Multiplying
+arm A's 24 measured per-parameter posterior widths as fractions of the prior range gives
+0.0020 of the prior box, i.e. **~1,900 of the 980,000 training theta inside a typical
+posterior**. That biases train and held-out inputs alike, so it produces no gap -- it would
+show as a floor on how close any flow gets to the exact posterior. It is linear in N (10x
+sims -> ~19,000 per posterior), unlike the `P/N` parameter-counting bound, which at
+P = 4.1M and N = 980k would put the asymptotic gap at 4.2 nats.
+
+The sim bank is 986,150 entries and the runs use 980,000, so this is not a loading
+question: more sims means generating them, at ~54 KB each (53 GB for the current bank, so
+~430 GB for 8M). No scaling anchor exists -- the pre-phicond runs logged only `train_nll` --
+so the exponent is unmeasured and a 4-point sweep at N = 125k/250k/500k/980k is the way to
+get it.
+
+## Resuming SMC upward: w becomes an axis instead of a campaign
+
+The tempering ladder is parameterised directly in w (`history` column 0), so a completed
+cloud is a valid SMC population at its own w and a run can continue from it rather than
+restart from the prior. `smc_gibbs_nestedsim.py --resume-from` loads theta, weights,
+`r2_final` and the adapted `lam`, skips the initial simulate batch entirely, and carries
+`log_z` forward so the final value is the evidence from the prior to the new target.
+
+The guard that makes it safe: the npz does not record which metric produced it, so main()
+re-simulates `--resume-check` particles and compares to the stored `r2`. On case 0 of the
+gold campaign this came back at **max relative |dr2| = 0.000e+00** -- bitwise agreement,
+confirming metric, observation and solver settings all match. It aborts otherwise. The
+source is opened read-only and the continuation writes to its own `--out-subdir`.
+
+Why this matters beyond saving the first ~11 stages: a single campaign run up to w=16 passes
+through every lower w on the way, so with per-stage particle snapshots it would yield the
+exact Gibbs posterior at w = 2, 4, 8, 16 from one campaign instead of one campaign per w --
+and through 7.5539, the baseline metric's fitted w_hat, for free. That is the measurement
+the matched-w figures need: the SMC line on them is the exact posterior at w=1.033 only, so
+at every other grid point it is a reference level with no bounding interpretation, and
+whether an arm pulling back at high w is moving toward or away from the exact posterior is
+currently undecidable. Snapshots are not yet implemented (the npz stores final particles
+plus per-stage summaries only, ~70 KB per stage to add).
