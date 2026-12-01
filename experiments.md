@@ -711,15 +711,20 @@ are scored on gives a better Gibbs posterior. Run to convergence under both metr
 same hifi_v2_test observations, each at its own truth-anchored w, it does not:
 
 ```
-paired on the 11 cases both campaigns had finished   CRPS     skill      IS95    skill   width
-A  real-cal metric  d_eff 180, w 1.033              0.1287   +0.198    0.8700  +0.094   0.7733
-B  hifi-cal metric  d_eff 156, w 0.6286             0.1304   +0.187    0.9016  +0.061   0.7849
-paired difference (B - A)   dCRPS +0.00172 +/- 0.00119 (1.4 sig)   dIS +0.0316 +/- 0.0464
+paired on all 16 cases (the hifi-metric campaign finished 2026-12-01)
+                                       CRPS     skill      IS95    skill   cov95   width
+A  real-cal metric  d_eff 180, w 1.033  0.1252   +0.221    0.8523  +0.119   0.945  0.7630
+B  hifi-cal metric  d_eff 156, w 0.6286 0.1285   +0.201    0.8725  +0.098   0.948  0.7794
+paired difference (B - A)   dCRPS +0.00323 +/- 0.00126 (2.6 sig)   dIS +0.0202 +/- 0.0349
 ```
 
-The IS difference flips sign when case 4 is dropped (-0.0136 +/- 0.0117), 4/11 cases favour
-B on CRPS, and the whole effect is ~1% of the score. The informative number is the **width
-ratio of 1.0150**: the metric changed substantially -- ell 26.13 -> 30.86, 44 modes -> 38,
+At the interim n=11 this read 1.4 sigma; the five cases that finished last (9, 11, 13, 16,
+20) favour A in four of five and it firms to **2.6 sigma**. So the targets do NOT simply
+coincide -- but the gap is the size the temperature difference alone predicts. Truth
+anchoring hands A the sharper w (1.033 against 0.6286), and B reads +0.163 at 0.6286
+against +0.181 at w=1, i.e. its own truth-anchored temperature costs it ~0.018 -- against
+an observed skill gap of 0.221 - 0.201 = 0.020. At matched w (below) B is ahead. The
+informative structural number is the **width ratio of 1.0215**: the metric changed substantially -- ell 26.13 -> 30.86, 44 modes -> 38,
 d_eff 180 -> 156 -- and re-anchoring w from 1.033 to 0.6286 put the posterior back within
 1.5%. That is the truth-anchored w calibration working as its definition requires, since
 `E||r||^2_M = d_eff/w` ties w to M and both sides move together.
@@ -895,6 +900,20 @@ The measured slope decays geometrically (A -0.147 -> -0.098 -> -0.057 per 100ep 
 ep400-660, implying tau ~209; B -0.091 -> -0.049 -> -0.016, tau ~115), consistent with the
 exponential fit. The power law is not excluded and disagrees by ~0.4 nats about where the
 floor is; 657 epochs cannot separate them.
+
+**The exponential fit is rejected by its own extrapolation.** Both runs finished at ep800
+*below* their fitted asymptotes -- A at 29.7201 against an asymptote of 29.7387 and a
+predicted 29.7652, B at 34.3645 against 34.3738 and 34.3877 -- and both set a best within
+their last ten epochs. A curve cannot pass its own asymptote, so the slower power-law
+reading is the right one and these runs were still gaining NLL at the stop.
+
+**And val NLL is not a proxy for hifi skill at all.** Over ep600 -> ep800 arm B's val
+improved (34.4171 -> 34.3645) while its hifi CRPS skill *fell at every w* (w=1 +0.186 ->
++0.185, w=4 +0.213 -> +0.208). Its matched-w peak is ep600, not ep800. Arm A improved on
+both. This also withdraws an in-session reading of B's ep500 -> ep600 move -- gaining at
+low w while shedding its high-w lead -- as "settling onto the target": ep800 slips back at
+every w, so that was a one-step wobble. The B - A matched-w gap narrows from ~0.014 at
+ep500/600 to ~0.009 at ep800.
 
 **But val NLL is the wrong convergence criterion.** At w=1, the only temperature with a
 measured exact ceiling, A moves +0.00125/100ep (ep100-500) and +0.001/100ep (ep500-600)
