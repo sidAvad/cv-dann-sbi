@@ -174,14 +174,20 @@ class BoundedNSF(nn.Module):
 
 
 def build_bounded_nsf(context_features, lo, hi, log_dims, num_bins=10,
-                      num_transforms=8, hidden_features=256, num_blocks=2):
+                      num_transforms=8, hidden_features=256, num_blocks=2,
+                      dropout=0.0):
+    """dropout applies inside the coupling CONDITIONER (the ResidualNet that emits the
+    spline parameters), never on the transform path -- the flow has to stay invertible
+    with a tractable log-det. nn.Dropout carries no parameters, so a checkpoint trained
+    with dropout loads into a dropout=0 model unchanged and eval needs no change."""
     dim = len(lo)
 
     def make_net(in_features, out_features):
         return ResidualNet(in_features, out_features,
                            hidden_features=hidden_features,
                            context_features=context_features,
-                           num_blocks=num_blocks)
+                           num_blocks=num_blocks,
+                           dropout_probability=dropout)
 
     layers = [BoxToUnit(lo, hi, log_dims)]
     for i in range(num_transforms):

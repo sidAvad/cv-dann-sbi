@@ -516,6 +516,12 @@ def main():
     parser.add_argument("--nsf-bins", type=int, default=10)
     parser.add_argument("--nsf-transforms", type=int, default=8)
     parser.add_argument("--nsf-hidden", type=int, default=256)
+    parser.add_argument("--flow-dropout", type=float, default=0.0,
+                        help="dropout inside the bounded-nsf coupling conditioners. "
+                             "Targets the train/val gap, which is pair recognition: at "
+                             "the top of the w window the injected noise is smaller than "
+                             "the distance to the nearest other sim, so phi still "
+                             "identifies it. See experiments.md.")
     parser.add_argument("--nested-sim-root", default="/home/sa4604/projects/nested-sim",
                         help="source of the prior box (bounded-nsf only)")
     parser.add_argument("--ckpt-every", type=int, default=0,
@@ -704,6 +710,7 @@ def main():
                   "last_epoch": start_epoch - 1, "resumed_from": args.resume_dir,
                   "metric_from": args.metric_dir,
                   "flow_arch": args.flow_arch, "cond_mode": args.cond_mode,
+                  "flow_dropout": args.flow_dropout,
                   "sn_ceiling": (src_meta.get("sn_ceiling", 2.0) if args.resume_dir
                                  else args.sn_ceiling)}
     if not (args.resume_dir or args.metric_dir):
@@ -791,7 +798,8 @@ def main():
             flow = build_bounded_nsf(cond_dim, theta_lo, theta_hi,
                                      log_dims, num_bins=args.nsf_bins,
                                      num_transforms=args.nsf_transforms,
-                                     hidden_features=args.nsf_hidden).to(device)
+                                     hidden_features=args.nsf_hidden,
+                                     dropout=args.flow_dropout).to(device)
             log(f"flow: bounded NSF, {args.nsf_transforms} transforms x "
                 f"{args.nsf_bins} bins, {len(log_dims)} log dims")
         else:
