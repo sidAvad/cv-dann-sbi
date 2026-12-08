@@ -296,6 +296,29 @@ def load_sim_tensors(data_dir, index_entries, stats, log):
     return theta, x
 
 
+def load_tensor_cache(path, manifest, stats_path, log):
+    """(theta, x) for the WHOLE manifest, precomputed by scripts/make_tensor_cache.py.
+
+    load_sim_tensors runs at ~200 sims/s because ReducedCVDataset opens and seeks per
+    item, so a 3M set costs ~4 h of wall clock in every run that reads it. The cache is
+    the same tensors extracted once in parallel; rows are in manifest order, so the
+    caller slices them exactly as it slices manifest["index"].
+
+    Refuses a cache built against a different manifest or a different norm_stats.json --
+    x is z-scored at extraction time, so a stats mismatch would silently train on
+    differently normalised inputs.
+    """
+    d = torch.load(path, weights_only=False, map_location="cpu")
+    if d["n_sims"] != len(manifest["index"]):
+        raise SystemExit(f"cache has {d['n_sims']} sims, manifest has "
+                         f"{len(manifest['index'])} -- rebuild the cache")
+    if Path(d["stats_path"]).resolve() != Path(stats_path).resolve():
+        raise SystemExit(f"cache was z-scored with {d['stats_path']} but this run uses "
+                         f"{stats_path} -- rebuild the cache or pass the matching stats")
+    log(f"  preload cache {path}: {d['n_sims']} sims, x {tuple(d['x'].shape)}")
+    return d["theta"], d["x"]
+
+
 def metric_to_torch(metric, obs, device, correction=None):
     m = {"k": metric.k, "Bn": torch.from_numpy(metric.Bn).to(device),
          "Q": torch.from_numpy(metric.Q).to(device),
@@ -563,6 +586,10 @@ def main():
                              "covariance, Sigma_c = I + U diag(a) U^T, plus a mean "
                              "offset. Fitted off-line from theta-paired residuals; see "
                              "experiments.md. Omitted, the noise stays N(0, I/w) in phi.")
+    parser.add_argument("--preload-cache", default=None,
+                        help="a .pt from scripts/make_tensor_cache.py holding (theta, x) "
+                             "for the whole manifest, in manifest order. Skips the "
+                             "per-item HDF5 walk, which is ~4 h on a 3M set.")
     parser.add_argument("--n-val-sims", type=int, default=4096,
                         help="Held-out sims for the validation NLL, taken from the "
                              "manifest entries AFTER the --n-sims training slice, so "
@@ -626,15 +653,26 @@ def main():
     manifest = load_manifest(sim_root / "manifest_train.json")
 
     log(f"Loading {args.n_sims} sim observations...")
-    sim_theta, sim_x_t = load_sim_tensors(sim_root / "train", manifest["index"][:args.n_sims], stats, log)
+    cache = load_tensor_cache(args.preload_cache, manifest, args.stats_path, log) \
+        if args.preload_cache else None
+    if cache is None:
+        sim_theta, sim_x_t = load_sim_tensors(sim_root / "train",
+                                              manifest["index"][:args.n_sims], stats, log)
+    else:
+        sim_theta, sim_x_t = cache[0][:args.n_sims], cache[1][:args.n_sims]
     sim_x = sim_x_t.numpy()
 
     val_idx = manifest["index"][args.n_sims:args.n_sims + args.n_val_sims]
     if args.n_val_sims and not val_idx:
         log(f"WARNING no held-out sims past --n-sims {args.n_sims} "
             f"({len(manifest['index'])} in manifest); validation disabled")
-    val_theta, val_x_t = (load_sim_tensors(sim_root / "train", val_idx, stats, log)
-                          if val_idx else (None, None))
+    if not val_idx:
+        val_theta, val_x_t = None, None
+    elif cache is None:
+        val_theta, val_x_t = load_sim_tensors(sim_root / "train", val_idx, stats, log)
+    else:
+        sl = slice(args.n_sims, args.n_sims + len(val_idx))
+        val_theta, val_x_t = cache[0][sl], cache[1][sl]
     if val_idx:
         log(f"Validation: {len(val_idx)} held-out sims (manifest "
             f"{args.n_sims}..{args.n_sims + len(val_idx) - 1})")
