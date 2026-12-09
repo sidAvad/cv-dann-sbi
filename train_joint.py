@@ -136,8 +136,12 @@ def gradient_penalty(critic: nn.Module, z_sim: torch.Tensor,
 
 def load_sim_data(data_dir: Path, manifest: dict, stats: dict, n: int, log,
                   include_sv: bool = True, scalar_norm: str = "legacy",
-                  noise_snr_db: float | None = None):
-    index   = manifest["index"][:n]
+                  noise_snr_db: float | None = None, start: int = 0):
+    """start lets a held-out block be taken from past the training slice. The manifest is
+    a fixed order, so [start, start+n) never overlaps [0, start) -- the validation sims
+    are disjoint from training by construction, not by a random split that would differ
+    between runs."""
+    index   = manifest["index"][start:start + n]
     dataset = ReducedCVDataset(str(data_dir), index, stats,
                                include_sv=include_sv, scalar_norm=scalar_norm,
                                noise_snr_db=noise_snr_db)
@@ -271,6 +275,10 @@ def main():
     parser.add_argument("--manifest-train",  default="manifest_train.json",
                         help="Manifest filename under sim-data-root (default: manifest_train.json)")
     parser.add_argument("--n-sims",          type=int, default=None)
+    parser.add_argument("--n-val-sims",      type=int, default=0, metavar="N",
+                        help="hold out N sims from past the training slice and report "
+                             "their NPE NLL each epoch, so the train/val gap is "
+                             "visible. 0 = no validation (the historical behaviour).")
     parser.add_argument("--noise-snr-db", type=float, default=None,
                         help="If set, adds white Gaussian noise to sim waveforms at this SNR "
                              "(dB), relative to each waveform's own power, before normalization "
@@ -388,6 +396,19 @@ def main():
         include_sv=include_sv, scalar_norm=scalar_norm, noise_snr_db=args.noise_snr_db,
     )
 
+    val_theta = val_x = None
+    if args.n_val_sims:
+        avail = len(manifest["index"]) - n_sims
+        if avail < args.n_val_sims:
+            raise SystemExit(f"--n-val-sims {args.n_val_sims}: only {avail} sims left in "
+                             f"the manifest past the {n_sims} training sims")
+        log(f"Loading {args.n_val_sims} held-out sims for validation...")
+        val_theta, val_x = load_sim_data(
+            Path(args.sim_data_root) / "train", manifest, stats, args.n_val_sims, log,
+            include_sv=include_sv, scalar_norm=scalar_norm,
+            noise_snr_db=args.noise_snr_db, start=n_sims,
+        )
+
     real_stats = None
     if args.real_norm_stats:
         with open(args.real_norm_stats) as f:
@@ -467,6 +488,7 @@ def main():
         wdgrl_critic=critic.describe(),
         data=dict(
             n_sims=n_sims,
+            n_val_sims=args.n_val_sims,
             n_real_beats=len(real_beats),
             sim_data_root=args.sim_data_root,
             real_data=args.real_data,
@@ -509,7 +531,8 @@ def main():
     ckpt_root  = run_dir / "checkpoints" / date_str
     csv_fh     = open(csv_path, "w", newline="")
     csv_writer = csv.writer(csv_fh)
-    csv_writer.writerow(["epoch", "task", "kl", "w1_est", "gp", "total", "lambda", "phase"])
+    csv_writer.writerow(["epoch", "task", "kl", "w1_est", "gp", "total", "lambda",
+                         "phase", "val_task"])
 
     log("Training...")
     for epoch in range(1, args.max_epochs + 1):
@@ -603,13 +626,38 @@ def main():
         avg_gp   = ep_gp   / n_batches
         avg_tot  = ep_tot  / n_batches
 
+        val_task = float("nan")
+        if val_theta is not None:
+            encoder.eval(); task_head.eval()
+            with torch.no_grad():
+                tot, cnt = 0.0, 0
+                for vs in range(0, len(val_theta), args.batch_size):
+                    xb = val_x[vs:vs + args.batch_size].to(DEVICE)
+                    tb = val_theta[vs:vs + args.batch_size].to(DEVICE)
+                    zb = encoder(xb)
+                    zb = zb[0] if is_vae else zb
+                    if is_flow:
+                        l = -task_head.log_prob(tb, condition=zb).mean()
+                    else:
+                        l = F.mse_loss(task_head(zb), xb[:, :WAVE_LEN])
+                    tot += l.item() * len(tb)
+                    cnt += len(tb)
+                val_task = tot / cnt
+            encoder.train(); task_head.train()
+
         csv_writer.writerow([epoch,
                              f"{avg_task:.5f}", f"{avg_kl:.5f}", f"{avg_w1:.5f}",
-                             f"{avg_gp:.5f}", f"{avg_tot:.5f}", f"{lambda_e:.4f}", phase])
+                             f"{avg_gp:.5f}", f"{avg_tot:.5f}", f"{lambda_e:.4f}", phase,
+                             "" if val_theta is None else f"{val_task:.5f}"])
         csv_fh.flush()
 
-        if phase == 2 and avg_tot < best_loss:
-            best_loss    = avg_tot
+        # Model selection follows the validation NLL when there is one. Without a val set
+        # this tracked the training total, which cannot detect overfitting at all -- the
+        # "best" checkpoint was then just the last epoch that happened to fit the training
+        # sims hardest.
+        sel = avg_tot if val_theta is None else val_task
+        if phase == 2 and sel < best_loss:
+            best_loss    = sel
             best_enc_sd  = {k: v.clone() for k, v in encoder.state_dict().items()}
             best_task_sd = {k: v.clone() for k, v in task_head.state_dict().items()}
             wait = 0
@@ -621,7 +669,10 @@ def main():
             kl_str = f"  kl={avg_kl:.4f}" if is_vae else ""
             log(f"  ep {epoch:4d}/{args.max_epochs}  [{phase_name}]"
                 f"  task={avg_task:.4f}{kl_str}  w1={avg_w1:.4f}  gp={avg_gp:.4f}"
-                f"  total={avg_tot:.4f}  λ={lambda_e:.3f}  wait={wait}")
+                f"  total={avg_tot:.4f}"
+                + ("" if val_theta is None else f"  val={val_task:.4f}"
+                                                f"  gap={val_task - avg_task:+.4f}")
+                + f"  λ={lambda_e:.3f}  wait={wait}")
 
         if args.ckpt_every and epoch % args.ckpt_every == 0:
             # The live weights at this epoch, NOT best_*_sd -- a snapshot is meant to
