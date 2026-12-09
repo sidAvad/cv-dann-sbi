@@ -319,6 +319,10 @@ def main():
     parser.add_argument("--patience",   type=int,   default=30,
                         help="Early stopping patience from start of phase 2")
     parser.add_argument("--log-every",  type=int,   default=5)
+    parser.add_argument("--ckpt-every", type=int,   default=0, metavar="N",
+                        help="also write a snapshot every N epochs to "
+                             "checkpoints/<ts>/epochNNNN/, so a long run can be "
+                             "evaluated before it finishes. 0 = final weights only.")
     args = parser.parse_args()
 
     is_flow    = args.objective.startswith("flow")
@@ -498,6 +502,11 @@ def main():
     best_task_sd = {k: v.clone() for k, v in task_head.state_dict().items()}
 
     csv_path   = run_dir / f"train_log_{date_str}.csv"
+    # Periodic snapshots live under checkpoints/<ts>/ (project convention), keyed by the
+    # same date_str as this run's train_log, so re-running the same --run name never
+    # overwrites a previous attempt's snapshots. The final best-loss weights still go to
+    # the flat run_dir paths, which every existing eval script resolves.
+    ckpt_root  = run_dir / "checkpoints" / date_str
     csv_fh     = open(csv_path, "w", newline="")
     csv_writer = csv.writer(csv_fh)
     csv_writer.writerow(["epoch", "task", "kl", "w1_est", "gp", "total", "lambda", "phase"])
@@ -613,6 +622,19 @@ def main():
             log(f"  ep {epoch:4d}/{args.max_epochs}  [{phase_name}]"
                 f"  task={avg_task:.4f}{kl_str}  w1={avg_w1:.4f}  gp={avg_gp:.4f}"
                 f"  total={avg_tot:.4f}  λ={lambda_e:.3f}  wait={wait}")
+
+        if args.ckpt_every and epoch % args.ckpt_every == 0:
+            # The live weights at this epoch, NOT best_*_sd -- a snapshot is meant to
+            # answer "what did the model look like at epoch N", and substituting the
+            # running best would make every snapshot after the best epoch identical.
+            d = ckpt_root / f"epoch{epoch:04d}"
+            d.mkdir(parents=True, exist_ok=True)
+            torch.save(encoder.state_dict(), d / "encoder.pt")
+            if is_flow:
+                torch.save(task_head, d / "flow_net.pt")
+            else:
+                torch.save(task_head.state_dict(), d / "decoder.pt")
+            log(f"  snapshot -> {d.relative_to(run_dir)}")
 
         if phase == 2 and wait >= args.patience:
             log(f"Early stop at epoch {epoch}  best_total={best_loss:.4f}")
