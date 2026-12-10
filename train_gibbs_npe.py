@@ -360,6 +360,44 @@ def phi_torch(x, m_t, o_t):
     return torch.cat([wk.reshape(B, -1), s / m_t["s_scal"][None, :]], 1)
 
 
+class PhiCNN(nn.Module):
+    """A learned embedding of phi, replacing the raw 156-d vector at the conditioner.
+
+    phi is [4 waveform channels x k_t basis coefficients, then 4 scalars]. The basis is
+    ordered: mode k has exactly k zero crossings (verified on the v2realcal metric, all
+    38 modes, Spearman 1.0), so the coefficient axis is a frequency ladder and a 1-D
+    convolution along it is a local frequency-band filter rather than an arbitrary
+    mixing. The 4 scalars have no such ordering and bypass the convolutions entirely.
+
+    This adds capacity INSIDE the phi subspace. It is not the same as --cond-mode
+    encoder, which reads the raw 809-d observation: the injected noise lives entirely in
+    the phi subspace, so a raw-x encoder can read the discarded complement as a
+    noiseless theta channel, which is why the encoder arms score far better on lofi and
+    far worse on hifi calibration. Nothing here sees outside phi.
+    """
+
+    def __init__(self, n_ch, k_t, n_scal, out_dim=128, width=64):
+        super().__init__()
+        self.n_ch, self.k_t, self.n_scal = n_ch, k_t, n_scal
+        self.conv = nn.Sequential(
+            nn.Conv1d(n_ch, width, 5, padding=2), nn.ReLU(),
+            nn.Conv1d(width, width, 5, padding=2), nn.ReLU(),
+            nn.Conv1d(width, width, 3, padding=1), nn.ReLU(),
+        )
+        self.head = nn.Sequential(
+            nn.Linear(width * k_t + n_scal, out_dim), nn.ReLU(),
+            nn.Linear(out_dim, out_dim),
+        )
+        self.out_dim = out_dim
+
+    def forward(self, phi):
+        B = phi.shape[0]
+        wk = phi[:, : self.n_ch * self.k_t].reshape(B, self.n_ch, self.k_t)
+        sc = phi[:, self.n_ch * self.k_t:]
+        h = self.conv(wk).reshape(B, -1)
+        return self.head(torch.cat([h, sc], 1))
+
+
 class WEmbed(nn.Module):
     """log w -> W_EMBED_DIM features. Standardized to [-1, 1] over the training range first,
     so w is not a single unit-scale channel among the encoder's latent dims."""
@@ -454,7 +492,7 @@ def load_calib_theta(path, real_files, cal_idx, keys):
     return np.stack(out)
 
 
-def save_snapshot(dst, E, flow, wemb, ckpt_dir, gibbs_meta, epoch):
+def save_snapshot(dst, E, flow, wemb, ckpt_dir, gibbs_meta, epoch, Pe=None):
     """Mid-training snapshot, in the same format load_gibbs_models expects.
 
     Written INSIDE the run's own checkpoint dir, so resolve_gibbs_ckpt -- which globs
@@ -466,6 +504,8 @@ def save_snapshot(dst, E, flow, wemb, ckpt_dir, gibbs_meta, epoch):
         torch.save(E.state_dict(), dst / "encoder.pt")
     torch.save(flow, dst / "flow_net.pt")
     torch.save(wemb, dst / "w_embed.pt")
+    if Pe is not None:
+        torch.save(Pe, dst / "phi_encoder.pt")
     shutil.copy2(ckpt_dir / "gibbs_metric.npz", dst / "gibbs_metric.npz")
     with open(dst / "gibbs_metric.json", "w") as f:
         json.dump({**gibbs_meta, "last_epoch": epoch}, f, indent=2)
@@ -614,6 +654,12 @@ def main():
                              "parametrization scales a layer by min(1, ceiling/sigma_1), "
                              "so a very large value (e.g. inf) is an exact no-op. Ignored "
                              "on --resume-dir, which keeps the source run's architecture.")
+    parser.add_argument("--phi-encoder", action="store_true",
+                        help="Embed phi with a 1-D CNN over the basis-coefficient axis "
+                             "instead of feeding the raw d_eff vector to the "
+                             "conditioner. Only meaningful with --cond-mode phi/concat.")
+    parser.add_argument("--phi-latent", type=int, default=128,
+                        help="Output width of --phi-encoder.")
     parser.add_argument("--cond-mode", default="encoder",
                         choices=["encoder", "phi", "concat"],
                         help="What the flow is conditioned on, alongside WEmbed(log w). "
@@ -622,6 +668,8 @@ def main():
                              "is defined on, so no encoder is built or trained. concat: "
                              "both, as [E(x), phi(x)] in that order.")
     args = parser.parse_args()
+    if args.phi_encoder and args.cond_mode == "encoder":
+        raise SystemExit("--phi-encoder has no effect under --cond-mode encoder")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     run_dir = Path(args.outputs_root) / args.run
@@ -748,6 +796,8 @@ def main():
                   "last_epoch": start_epoch - 1, "resumed_from": args.resume_dir,
                   "metric_from": args.metric_dir,
                   "flow_arch": args.flow_arch, "cond_mode": args.cond_mode,
+                  "phi_encoder": bool(args.phi_encoder),
+                  "phi_latent": (args.phi_latent if args.phi_encoder else None),
                   "flow_dropout": args.flow_dropout,
                   "sn_ceiling": (src_meta.get("sn_ceiling", 2.0) if args.resume_dir
                                  else args.sn_ceiling)}
@@ -782,8 +832,9 @@ def main():
     # film modulates the features in place, so nothing is appended for w
     w_cond_dim = (0 if args.w_cond == "film"
                   else (1 if args.flow_arch == "mdn" else W_EMBED_DIM))
-    feature_dim = ((args.latent_dim if use_enc else 0)
-                   + (metric.d_eff if use_phi else 0))
+    phi_dim = (args.phi_latent if (use_phi and args.phi_encoder) else
+               (metric.d_eff if use_phi else 0))
+    feature_dim = (args.latent_dim if use_enc else 0) + phi_dim
     mu_lo, mu_hi = (args.mu_scale_range if args.mu_scale_range else (1.0, 1.0))
     mu_cond_dim = 1 if args.mu_scale_range else 0
     cond_dim = feature_dim + w_cond_dim + mu_cond_dim
@@ -792,8 +843,8 @@ def main():
                          f"{src_meta.get('cond_mode', 'encoder')!r}, not "
                          f"{args.cond_mode!r}; that is a different model")
     log(f"conditioning: {args.cond_mode}  cond_dim={cond_dim} "
-        f"(E {args.latent_dim if use_enc else 0} + phi {metric.d_eff if use_phi else 0} "
-        f"+ w {w_cond_dim})")
+        f"(E {args.latent_dim if use_enc else 0} + phi {phi_dim} + w {w_cond_dim})"
+        + ("  [phi-CNN]" if (use_phi and args.phi_encoder) else ""))
     if args.resume_dir:
         # a resume reproduces the source run's encoder exactly; --sn-ceiling does not
         # apply here, since a different ceiling is a different model
@@ -805,10 +856,15 @@ def main():
             E.load_state_dict(torch.load(src / "encoder.pt", map_location=device))
         flow = torch.load(src / "flow_net.pt", weights_only=False).to(device)
         wemb = torch.load(src / "w_embed.pt", weights_only=False).to(device)
+        Pe = (torch.load(src / "phi_encoder.pt", weights_only=False).to(device)
+              if (use_phi and args.phi_encoder) else None)
     else:
         E = LipschitzReducedAutoencoderEncoder(
             latent_dim=args.latent_dim, sn_ceiling=args.sn_ceiling,
             proj_hidden=None, n_scalars=N_SCALARS).to(device) if use_enc else None
+        Pe = (PhiCNN(NW, metric.k_t, metric.d_eff - NW * metric.k_t,
+                     out_dim=args.phi_latent).to(device)
+              if (use_phi and args.phi_encoder) else None)
         if args.w_cond == "film":
             wemb = WFiLM(feature_dim, center=(lo + hi) / 2,
                          half_width=(hi - lo) / 2).to(device)
@@ -843,7 +899,8 @@ def main():
         else:
             flow = build_flow_net("maf", cond_dim, theta_all,
                                   hidden_features=128, num_transforms=5).to(device)
-    flow_params = list(flow.parameters()) + list(wemb.parameters())
+    flow_params = (list(flow.parameters()) + list(wemb.parameters())
+                   + (list(Pe.parameters()) if Pe is not None else []))
     enc_params = list(E.parameters()) if E is not None else []
     head_lr = args.lr if args.head_lr is None else args.head_lr
     opt = torch.optim.Adam([{"params": enc_params, "lr": args.lr},
@@ -887,6 +944,8 @@ def main():
     def _eval_mode():
         if E is not None:
             E.eval()
+        if Pe is not None:
+            Pe.eval()
         flow.eval(); wemb.eval()
 
     def _cond(x_b, w_b, mu_c=1.0):
@@ -896,7 +955,8 @@ def main():
         if use_enc:
             parts.append(E(x_b))
         if use_phi:
-            parts.append(phi_torch(x_b, m_t, o_t))
+            ph_b = phi_torch(x_b, m_t, o_t)
+            parts.append(Pe(ph_b) if Pe is not None else ph_b)
         if args.w_cond == "film":
             c = wemb(torch.cat(parts, 1), w_b)
             if args.mu_scale_range:
@@ -1103,6 +1163,8 @@ def main():
         trainable = (enc_params if train_E else []) + (flow_params if train_flow else [])
         if E is not None:
             E.train()
+        if Pe is not None:
+            Pe.train()
         flow.train(); wemb.train()
 
         total, n = 0.0, 0
@@ -1116,7 +1178,8 @@ def main():
             if use_enc:
                 parts.append(E(x_noisy))
             if use_phi:
-                parts.append(phi_torch(x_noisy, m_t, o_t))
+                ph = phi_torch(x_noisy, m_t, o_t)
+                parts.append(Pe(ph) if Pe is not None else ph)
             if args.w_cond == "film":
                 cond = wemb(torch.cat(parts, 1), log_w)
                 if mu_c is not None:
@@ -1151,7 +1214,7 @@ def main():
         if v is not None and v < best_val:
             best_val, best_epoch = v, epoch
             save_snapshot(ckpt_dir / "best_val", E, flow, wemb, ckpt_dir,
-                          gibbs_meta, epoch)
+                          gibbs_meta, epoch, Pe=Pe)
         elif args.patience and v is not None and epoch - best_epoch >= args.patience:
             log(f"early stop: val_nll has not improved on {best_val:.4f} (ep "
                 f"{best_epoch}) for {epoch - best_epoch} epochs")
@@ -1184,13 +1247,15 @@ def main():
 
         if args.ckpt_every and epoch % args.ckpt_every == 0:
             save_snapshot(ckpt_dir / f"epoch{epoch:04d}", E, flow, wemb,
-                          ckpt_dir, gibbs_meta, epoch)
+                          ckpt_dir, gibbs_meta, epoch, Pe=Pe)
             log(f"       snapshot -> epoch{epoch:04d}")
 
     if E is not None:
         torch.save(E.state_dict(), ckpt_dir / "encoder.pt")
     torch.save(flow, ckpt_dir / "flow_net.pt")
     torch.save(wemb, ckpt_dir / "w_embed.pt")
+    if Pe is not None:
+        torch.save(Pe, ckpt_dir / "phi_encoder.pt")
     torch.save(opt.state_dict(), ckpt_dir / "opt_state.pt")
     gibbs_meta["last_epoch"] = last_epoch
     with open(gibbs_meta_path, "w") as f:
