@@ -862,7 +862,8 @@ def main():
         E = LipschitzReducedAutoencoderEncoder(
             latent_dim=args.latent_dim, sn_ceiling=args.sn_ceiling,
             proj_hidden=None, n_scalars=N_SCALARS).to(device) if use_enc else None
-        Pe = (PhiCNN(NW, metric.k_t, metric.d_eff - NW * metric.k_t,
+        # Metric exposes the per-wave mode count as .k; only to_dict() renames it k_t.
+        Pe = (PhiCNN(NW, metric.k, metric.d_eff - NW * metric.k,
                      out_dim=args.phi_latent).to(device)
               if (use_phi and args.phi_encoder) else None)
         if args.w_cond == "film":
