@@ -1179,8 +1179,9 @@ def main():
             if use_enc:
                 parts.append(E(x_noisy))
             if use_phi:
-                ph = phi_torch(x_noisy, m_t, o_t)
-                parts.append(Pe(ph) if Pe is not None else ph)
+                # not `ph`: that name is the epoch's phase in this loop
+                phi_x = phi_torch(x_noisy, m_t, o_t)
+                parts.append(Pe(phi_x) if Pe is not None else phi_x)
             if args.w_cond == "film":
                 cond = wemb(torch.cat(parts, 1), log_w)
                 if mu_c is not None:
