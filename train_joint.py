@@ -538,7 +538,13 @@ def main():
     for epoch in range(1, args.max_epochs + 1):
         phase     = get_phase(epoch)
         lambda_e  = get_lambda(epoch)
-        use_wdgrl = (phase == 2)
+        # No critic when the domain term is switched off. total = task + lambda_e *
+        # domain_loss, so at --lambda-target 0 the critic's gradient contribution is
+        # identically zero and its own optimiser only updates weights that inference
+        # never touches -- it was costing n_critic extra forward/backward passes per
+        # batch (measured: 169 s/epoch against 35 s) to compute nothing. Runs with a
+        # nonzero lambda are unaffected.
+        use_wdgrl = (phase == 2) and args.lambda_target > 0
 
         encoder.train(); task_head.train(); critic.train()
 
