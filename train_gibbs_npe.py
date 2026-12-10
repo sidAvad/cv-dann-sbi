@@ -344,6 +344,22 @@ def metric_to_torch(metric, obs, device, correction=None):
     return m, o
 
 
+def apply_noise(x, log_w, m_t, o_t, mu_scale, plain_npe, raw_sigma):
+    """Metric-consistent noise, or the plain-NPE isotropic alternative.
+
+    The plain-NPE branch deliberately ignores the metric: the perturbation is the same
+    in every z-scored coordinate, which is what makes it the naive baseline the Gibbs
+    treatment is being compared against. z-space, not raw mmHg, so that "isotropic" is
+    a meaningful statement -- the four pressure waveforms differ several-fold in
+    amplitude, and one sigma in mmHg would swamp Pra while barely touching Pap.
+    """
+    if not plain_npe:
+        return noisy_obs(x, log_w, m_t, o_t, mu_scale)
+    if not raw_sigma:
+        return x
+    return x + raw_sigma * torch.randn_like(x)
+
+
 def phi_torch(x, m_t, o_t):
     """phi(x) for a z-space batch, on device: the whitened features the Gibbs likelihood
     is defined on. Mirrors Observables.raw + phi_from_z exactly, including the log on SV.
@@ -654,6 +670,14 @@ def main():
                              "parametrization scales a layer by min(1, ceiling/sigma_1), "
                              "so a very large value (e.g. inf) is an exact no-op. Ignored "
                              "on --resume-dir, which keeps the source run's architecture.")
+    parser.add_argument("--raw-noise-sigma", type=float, default=None,
+                        help="Plain-NPE baseline: add isotropic N(0, sigma^2 I) to the "
+                             "z-scored observation, every coordinate alike, with no "
+                             "metric and no whitening. Drops the w input, since there "
+                             "is no tempering to amortise. Pass --no-noise for the "
+                             "sigma = 0 corner.")
+    parser.add_argument("--no-noise", action="store_true",
+                        help="Plain-NPE baseline on clean sims: no noise, no w input.")
     parser.add_argument("--phi-encoder", action="store_true",
                         help="Embed phi with a 1-D CNN over the basis-coefficient axis "
                              "instead of feeding the raw d_eff vector to the "
@@ -668,6 +692,18 @@ def main():
                              "is defined on, so no encoder is built or trained. concat: "
                              "both, as [E(x), phi(x)] in that order.")
     args = parser.parse_args()
+    if args.no_noise and args.raw_noise_sigma is not None:
+        raise SystemExit("--no-noise is --raw-noise-sigma 0; pass one")
+    # Both are the plain-NPE corner: no metric noise, so no w to condition on. Keeping
+    # the w input would leave a constant channel in the conditioner that a later
+    # checkpoint load would still expect.
+    plain_npe = args.no_noise or args.raw_noise_sigma is not None
+    if plain_npe and args.w_cond == "film":
+        raise SystemExit("--w-cond film needs an amortised w; drop it for the "
+                         "plain-NPE arms")
+    if plain_npe and args.correction:
+        raise SystemExit("--correction is a metric-space noise model; it has no "
+                         "meaning alongside --raw-noise-sigma/--no-noise")
     if args.phi_encoder and args.cond_mode == "encoder":
         raise SystemExit("--phi-encoder has no effect under --cond-mode encoder")
 
@@ -796,6 +832,8 @@ def main():
                   "last_epoch": start_epoch - 1, "resumed_from": args.resume_dir,
                   "metric_from": args.metric_dir,
                   "flow_arch": args.flow_arch, "cond_mode": args.cond_mode,
+                  "plain_npe": bool(plain_npe),
+                  "raw_noise_sigma": args.raw_noise_sigma,
                   "phi_encoder": bool(args.phi_encoder),
                   "phi_latent": (args.phi_latent if args.phi_encoder else None),
                   "flow_dropout": args.flow_dropout,
@@ -830,7 +868,7 @@ def main():
         raise SystemExit("--w-cond film is redundant for the mdn head, which FiLMs on w "
                          "internally; use --w-cond concat")
     # film modulates the features in place, so nothing is appended for w
-    w_cond_dim = (0 if args.w_cond == "film"
+    w_cond_dim = (0 if (args.w_cond == "film" or plain_npe)
                   else (1 if args.flow_arch == "mdn" else W_EMBED_DIM))
     phi_dim = (args.phi_latent if (use_phi and args.phi_encoder) else
                (metric.d_eff if use_phi else 0))
@@ -844,7 +882,10 @@ def main():
                          f"{args.cond_mode!r}; that is a different model")
     log(f"conditioning: {args.cond_mode}  cond_dim={cond_dim} "
         f"(E {args.latent_dim if use_enc else 0} + phi {phi_dim} + w {w_cond_dim})"
-        + ("  [phi-CNN]" if (use_phi and args.phi_encoder) else ""))
+        + ("  [phi-CNN]" if (use_phi and args.phi_encoder) else "")
+        + ("" if not plain_npe else
+           ("  [plain NPE, clean]" if args.no_noise
+            else f"  [plain NPE, isotropic z-space sigma={args.raw_noise_sigma:g}]")))
     if args.resume_dir:
         # a resume reproduces the source run's encoder exactly; --sn-ceiling does not
         # apply here, since a different ceiling is a different model
@@ -937,7 +978,8 @@ def main():
             for _ in range(max(1, args.val_eps_draws)):
                 vlog_w = lo + (hi - lo) * torch.rand(vx.shape[0], 1, device=device)
                 vmu = (torch.ones(vx.shape[0], 1) if args.mu_scale_range else None)
-                val_pack.append((vth, noisy_obs(vx, vlog_w, m_t, o_t, vmu), vlog_w))
+                val_pack.append((vth, apply_noise(vx, vlog_w, m_t, o_t, vmu,
+                                                 plain_npe, args.raw_noise_sigma), vlog_w))
             del vx
         if len(val_pack) > 1:
             log(f"validation NLL averaged over {len(val_pack)} noise realisations")
@@ -958,6 +1000,10 @@ def main():
         if use_phi:
             ph_b = phi_torch(x_b, m_t, o_t)
             parts.append(Pe(ph_b) if Pe is not None else ph_b)
+        if plain_npe:
+            extra = ([torch.full((x_b.shape[0], 1), float(mu_c), device=x_b.device)]
+                     if args.mu_scale_range else [])
+            return torch.cat(parts + extra, 1)
         if args.w_cond == "film":
             c = wemb(torch.cat(parts, 1), w_b)
             if args.mu_scale_range:
@@ -1174,7 +1220,7 @@ def main():
             log_w = lo + (hi - lo) * torch.rand(x.shape[0], 1, device=device)
             mu_c = (mu_lo + (mu_hi - mu_lo) * torch.rand(x.shape[0], 1, device=device)
                     if args.mu_scale_range else None)
-            x_noisy = noisy_obs(x, log_w, m_t, o_t, mu_c)
+            x_noisy = apply_noise(x, log_w, m_t, o_t, mu_c, plain_npe, args.raw_noise_sigma)
             parts = []
             if use_enc:
                 parts.append(E(x_noisy))
@@ -1182,7 +1228,9 @@ def main():
                 # not `ph`: that name is the epoch's phase in this loop
                 phi_x = phi_torch(x_noisy, m_t, o_t)
                 parts.append(Pe(phi_x) if Pe is not None else phi_x)
-            if args.w_cond == "film":
+            if plain_npe:
+                cond = torch.cat(parts + ([mu_c] if mu_c is not None else []), 1)
+            elif args.w_cond == "film":
                 cond = wemb(torch.cat(parts, 1), log_w)
                 if mu_c is not None:
                     cond = torch.cat([cond, mu_c], 1)
