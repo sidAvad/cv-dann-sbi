@@ -988,7 +988,13 @@ def main():
     n_head = sum(p.numel() for p in flow_params)
     log(f"parameters: encoder {n_enc:,} + head {n_head:,} = {n_enc + n_head:,}")
     if args.resume_dir:
-        opt.load_state_dict(torch.load(src / "opt_state.pt", weights_only=False))
+        # Mid-training snapshots (--ckpt-every) carry weights but no optimizer state, so a
+        # resume from one starts Adam fresh rather than failing.
+        opt_state_f = src / "opt_state.pt"
+        if opt_state_f.exists():
+            opt.load_state_dict(torch.load(opt_state_f, weights_only=False))
+        else:
+            log(f"  no opt_state.pt in {src}: Adam moments start fresh")
 
     sim_dl = DataLoader(TensorDataset(sim_theta, sim_x_t), batch_size=args.batch_size, shuffle=True,
                         num_workers=0, pin_memory=True, drop_last=True)
