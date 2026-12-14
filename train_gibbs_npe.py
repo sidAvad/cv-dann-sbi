@@ -344,7 +344,7 @@ def metric_to_torch(metric, obs, device, correction=None):
     return m, o
 
 
-def apply_noise(x, log_w, m_t, o_t, mu_scale, plain_npe, raw_sigma):
+def apply_noise(x, log_w, m_t, o_t, mu_scale, plain_npe, raw_sigma, snr_db=None):
     """Metric-consistent noise, or the plain-NPE isotropic alternative.
 
     The plain-NPE branch deliberately ignores the metric: the perturbation is the same
@@ -355,6 +355,20 @@ def apply_noise(x, log_w, m_t, o_t, mu_scale, plain_npe, raw_sigma):
     """
     if not plain_npe:
         return noisy_obs(x, log_w, m_t, o_t, mu_scale)
+    if snr_db is not None:
+        # The NPE+11dB form: noise_sd = this case's own within-beat sd for that channel,
+        # over 10^(SNR/20). Done on the z-scored waves, which is exact -- the per-channel
+        # wave_std cancels between the sd and the scaling, so it equals doing it in raw
+        # mmHg and re-z-scoring. Scalars are NOT touched: their residual is dominated by
+        # a systematic sbp offset (+0.48 z) that zero-mean noise cannot represent, and
+        # the 11dB arm leaves them clean too.
+        B = x.shape[0]
+        w = x[:, :WAVE_LEN].reshape(B, NW, T)
+        sd = w.std(dim=2, keepdim=True)
+        out = x.clone()
+        out[:, :WAVE_LEN] = (w + torch.randn_like(w) * (sd / 10 ** (snr_db / 20))
+                             ).reshape(B, WAVE_LEN)
+        return out
     if not raw_sigma:
         return x
     return x + raw_sigma * torch.randn_like(x)
@@ -676,6 +690,13 @@ def main():
                              "metric and no whitening. Drops the w input, since there "
                              "is no tempering to amortise. Pass --no-noise for the "
                              "sigma = 0 corner.")
+    parser.add_argument("--raw-noise-snr-db", type=float, default=None,
+                        help="Plain-NPE baseline in the NPE+11dB functional form: per "
+                             "case and per channel, noise_sd = that waveform's own "
+                             "within-beat sd / 10^(SNR/20). WAVEFORMS ONLY -- the 5 "
+                             "scalars stay clean, as in the 11dB arm. Drops the w input. "
+                             "Fitted value for this benchmark is 6.08 dB, energy-matched "
+                             "to the paired lofi/hifi residual.")
     parser.add_argument("--no-noise", action="store_true",
                         help="Plain-NPE baseline on clean sims: no noise, no w input.")
     parser.add_argument("--phi-encoder", action="store_true",
@@ -697,7 +718,12 @@ def main():
     # Both are the plain-NPE corner: no metric noise, so no w to condition on. Keeping
     # the w input would leave a constant channel in the conditioner that a later
     # checkpoint load would still expect.
-    plain_npe = args.no_noise or args.raw_noise_sigma is not None
+    _nf = [bool(args.no_noise), args.raw_noise_sigma is not None,
+           args.raw_noise_snr_db is not None]
+    if sum(_nf) > 1:
+        raise SystemExit("--no-noise / --raw-noise-sigma / --raw-noise-snr-db are "
+                         "alternatives; pass at most one")
+    plain_npe = any(_nf)
     if plain_npe and args.w_cond == "film":
         raise SystemExit("--w-cond film needs an amortised w; drop it for the "
                          "plain-NPE arms")
@@ -834,6 +860,7 @@ def main():
                   "flow_arch": args.flow_arch, "cond_mode": args.cond_mode,
                   "plain_npe": bool(plain_npe),
                   "raw_noise_sigma": args.raw_noise_sigma,
+                  "raw_noise_snr_db": args.raw_noise_snr_db,
                   "phi_encoder": bool(args.phi_encoder),
                   "phi_latent": (args.phi_latent if args.phi_encoder else None),
                   "flow_dropout": args.flow_dropout,
@@ -885,7 +912,9 @@ def main():
         + ("  [phi-CNN]" if (use_phi and args.phi_encoder) else "")
         + ("" if not plain_npe else
            ("  [plain NPE, clean]" if args.no_noise
-            else f"  [plain NPE, isotropic z-space sigma={args.raw_noise_sigma:g}]")))
+            else (f"  [plain NPE, per-case SNR {args.raw_noise_snr_db:g} dB, waves only]"
+                  if args.raw_noise_snr_db is not None
+                  else f"  [plain NPE, isotropic z-space sigma={args.raw_noise_sigma:g}]"))))
     if args.resume_dir:
         # a resume reproduces the source run's encoder exactly; --sn-ceiling does not
         # apply here, since a different ceiling is a different model
@@ -979,7 +1008,8 @@ def main():
                 vlog_w = lo + (hi - lo) * torch.rand(vx.shape[0], 1, device=device)
                 vmu = (torch.ones(vx.shape[0], 1) if args.mu_scale_range else None)
                 val_pack.append((vth, apply_noise(vx, vlog_w, m_t, o_t, vmu,
-                                                 plain_npe, args.raw_noise_sigma), vlog_w))
+                                                 plain_npe, args.raw_noise_sigma,
+                                                 args.raw_noise_snr_db), vlog_w))
             del vx
         if len(val_pack) > 1:
             log(f"validation NLL averaged over {len(val_pack)} noise realisations")
@@ -1220,7 +1250,8 @@ def main():
             log_w = lo + (hi - lo) * torch.rand(x.shape[0], 1, device=device)
             mu_c = (mu_lo + (mu_hi - mu_lo) * torch.rand(x.shape[0], 1, device=device)
                     if args.mu_scale_range else None)
-            x_noisy = apply_noise(x, log_w, m_t, o_t, mu_c, plain_npe, args.raw_noise_sigma)
+            x_noisy = apply_noise(x, log_w, m_t, o_t, mu_c, plain_npe,
+                                  args.raw_noise_sigma, args.raw_noise_snr_db)
             parts = []
             if use_enc:
                 parts.append(E(x_noisy))
