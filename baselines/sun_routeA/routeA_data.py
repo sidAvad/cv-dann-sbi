@@ -24,7 +24,8 @@ sys.path.insert(0, str(REPO))
 from bounded_nsf import BoxToUnit                                    # noqa: E402
 from dataset import (PARAM_KEYS_INFER, N_SCALARS,                    # noqa: E402
                      load_manifest, load_stats)
-from train_gibbs_npe import WAVE_LEN, load_sim_tensors               # noqa: E402
+from train_gibbs_npe import (WAVE_LEN, load_sim_tensors,              # noqa: E402
+                             load_tensor_cache)
 
 X_DIM = WAVE_LEN + N_SCALARS          # 809
 THETA_DIM = len(PARAM_KEYS_INFER)     # 24
@@ -63,21 +64,37 @@ def beta_partition(n_rows, n_betas, equal=True):
     return slices, per, unused
 
 
-def build_base(sim_root, stats_path, n_sims, n_val_sims, nested_sim_root, log=print):
-    """Mirror train_gibbs_npe.py's data selection exactly, then add unit-cube theta."""
+def build_base(sim_root, stats_path, n_sims, n_val_sims, nested_sim_root, log=print,
+               preload_cache=None):
+    """Mirror train_gibbs_npe.py's data selection exactly, then add unit-cube theta.
+
+    preload_cache is the same tensor cache train_gibbs_npe takes: the serial HDF5 walk
+    runs at ~200 sims/s, which is 4+ hours at 3M, and the cache holds exactly these
+    tensors in manifest order. load_tensor_cache validates the sim count and the stats
+    file it was built with, so a mismatched cache raises instead of silently training on
+    the wrong normalisation.
+    """
     sim_root, stats_path = Path(sim_root), Path(stats_path)
     stats = load_stats(stats_path)
     manifest = load_manifest(sim_root / "manifest_train.json")
+    cache = (load_tensor_cache(preload_cache, manifest, stats_path, log)
+             if preload_cache else None)
 
     log(f"Loading {n_sims} sim observations (same slice as Gibbs NPE)...")
-    theta, x = load_sim_tensors(sim_root / "train", manifest["index"][:n_sims], stats, log)
+    if cache is None:
+        theta, x = load_sim_tensors(sim_root / "train", manifest["index"][:n_sims], stats, log)
+    else:
+        theta, x = cache[0][:n_sims], cache[1][:n_sims]
 
     val_idx = manifest["index"][n_sims:n_sims + n_val_sims]
-    if val_idx:
+    if not val_idx:
+        val_theta = val_x = None
+    elif cache is None:
         log(f"Loading {len(val_idx)} held-out sims (manifest {n_sims}..{n_sims + len(val_idx) - 1})...")
         val_theta, val_x = load_sim_tensors(sim_root / "train", val_idx, stats, log)
     else:
-        val_theta = val_x = None
+        sl = slice(n_sims, n_sims + len(val_idx))
+        val_theta, val_x = cache[0][sl], cache[1][sl]
 
     tf, log_dims = box_to_unit(nested_sim_root)
     with torch.no_grad():
@@ -99,6 +116,9 @@ def main():
     p.add_argument("--n-sims", type=int, default=980_000)
     p.add_argument("--n-val-sims", type=int, default=4096)
     p.add_argument("--betas", default="0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.1,1.3,1.5")
+    p.add_argument("--preload-cache", default=None,
+                   help="tensors_*.pt from scripts/make_tensor_cache.py; skips the "
+                        "serial HDF5 walk (~4h at 3M sims)")
     p.add_argument("--out", required=True, help="output directory")
     a = p.parse_args()
 
@@ -107,7 +127,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
 
     d = build_base(a.sim_data_root, a.stats_path, a.n_sims, a.n_val_sims,
-                   a.nested_sim_root)
+                   a.nested_sim_root, preload_cache=a.preload_cache)
 
     pairs = torch.cat([d["theta_unit"], d["x"]], dim=1)
     assert pairs.shape == (d["n_sims"], THETA_DIM + X_DIM), pairs.shape
