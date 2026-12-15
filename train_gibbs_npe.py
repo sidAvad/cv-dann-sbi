@@ -621,6 +621,12 @@ def main():
                         help="snapshot encoder/flow/w_embed every N epochs into "
                              "<ckpt_dir>/epoch<NNNN>/, for tracking a metric against "
                              "training epoch. 0 disables.")
+    parser.add_argument("--divergence-margin", type=float, default=10.0,
+                        help="nats: stop if val_nll stays this far ABOVE its best for "
+                             "--divergence-patience consecutive epochs. 0 disables. "
+                             "Deliberately loose -- this is a catastrophe detector, not "
+                             "an early stopper; see --patience for the latter.")
+    parser.add_argument("--divergence-patience", type=int, default=3)
     parser.add_argument("--resume-dir", default=None,
                         help="Checkpoint dir (checkpoints/<ts>) of a previous run to continue. "
                              "Reuses its metric and w_hat; epochs continue from its last epoch.")
@@ -1232,6 +1238,7 @@ def main():
         f"phases flow<={flow_end}, enc<={enc_end}, joint after")
     last_epoch = start_epoch - 1
     best_val, best_epoch = float("inf"), start_epoch - 1
+    n_above = 0
     for epoch in range(start_epoch, args.max_epochs + 1):
         if sched is not None and epoch > start_epoch:
             sched.step()
@@ -1275,6 +1282,12 @@ def main():
                 extra = [wemb(log_w)] + ([mu_c] if mu_c is not None else [])
                 cond = torch.cat(parts + extra, 1)
             loss = -flow.log_prob(theta, condition=cond).mean()
+            if not torch.isfinite(loss):
+                log(f"DIVERGED: non-finite training loss at epoch {epoch}. Stopping "
+                    f"before it reaches the weights; {ckpt_dir / 'best_val'} holds the "
+                    f"last good snapshot.")
+                csv_fh.flush()
+                sys.exit(3)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(trainable, args.grad_clip)
@@ -1306,6 +1319,21 @@ def main():
             log(f"early stop: val_nll has not improved on {best_val:.4f} (ep "
                 f"{best_epoch}) for {epoch - best_epoch} epochs")
             break
+
+        # Divergence is not the same event as "no longer improving": these runs leave
+        # their basin in a single step and never return, so the test is how far ABOVE
+        # the best val sits, not how long since it moved. Exit 3 rather than break, so
+        # the diverged weights are never written over the final artifacts and a
+        # supervisor can tell this apart from a clean finish.
+        if v is not None and args.divergence_margin > 0 and best_val < float("inf"):
+            n_above = n_above + 1 if v > best_val + args.divergence_margin else 0
+            if n_above >= args.divergence_patience:
+                log(f"DIVERGED: val_nll has been more than {args.divergence_margin:g} "
+                    f"above its best ({best_val:.4f} @ ep {best_epoch}) for {n_above} "
+                    f"consecutive epochs. Stopping; {ckpt_dir / 'best_val'} holds the "
+                    f"last good snapshot.")
+                csv_fh.flush()
+                sys.exit(3)
 
         if calib and epoch % args.calib_every == 0:
             c = calib_now()
