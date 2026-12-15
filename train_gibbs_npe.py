@@ -989,7 +989,14 @@ def main():
         # per-epoch cosine to zero over the full schedule, so a higher --lr applies early
         # and decays out rather than being carried to the end
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.max_epochs)
-        log(f"lr schedule: cosine {args.lr:g} -> 0 over {args.max_epochs} epochs")
+        # The scheduler is built fresh in every process, so a resume would restart the
+        # cosine at its peak -- undoing the decay for the rest of the run. Fast-forward
+        # it to where the schedule actually is.
+        for _ in range(max(0, start_epoch - 1)):
+            sched.step()
+        log(f"lr schedule: cosine {args.lr:g} -> 0 over {args.max_epochs} epochs"
+            + ("" if start_epoch == 1 else
+               f"  (resumed at ep {start_epoch}: lr {sched.get_last_lr()[0]:.3e})"))
     n_enc = sum(p.numel() for p in enc_params)
     n_head = sum(p.numel() for p in flow_params)
     log(f"parameters: encoder {n_enc:,} + head {n_head:,} = {n_enc + n_head:,}")
