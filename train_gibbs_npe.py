@@ -239,7 +239,7 @@ def bin_of(x, metric_t, obs_t):
     return torch.bucketize(ch.max(dim=1).values, metric_t["cor_edges"])
 
 
-def noisy_obs(x, log_w, metric_t, obs_t, mu_scale=None):
+def noisy_obs(x, log_w, metric_t, obs_t, mu_scale=None, clean_scalars=False):
     """Apply metric-consistent noise to a batch in z-space. Fresh noise per call.
 
     The draw is made in phi coordinates, where the metric says the noise is white: the
@@ -276,8 +276,14 @@ def noisy_obs(x, log_w, metric_t, obs_t, mu_scale=None):
     noise = z @ metric_t["Bn"]
     waves = waves + noise * (metric_t["s_wave"] / obs_t["wave_std"])[None, :, None]
     sc = x[:, WAVE_LEN:].clone()
-    sc[:, :3] = sc[:, :3] + e[:, :3] * (metric_t["s_scal"][:3] / obs_t["pas_std"])
-    sc[:, 3:4] = sc[:, 3:4] * torch.exp(e[:, 3:4] * metric_t["s_scal"][3])
+    if not clean_scalars:
+        sc[:, :3] = sc[:, :3] + e[:, :3] * (metric_t["s_scal"][:3] / obs_t["pas_std"])
+        sc[:, 3:4] = sc[:, 3:4] * torch.exp(e[:, 3:4] * metric_t["s_scal"][3])
+    # clean_scalars leaves the 5 scalars exactly as measured. phi is computed on the
+    # returned observation, so its 4 scalar features come out clean too and the
+    # conditioner sees MAP/SBP/DBP/SV unperturbed while the waveforms stay noised.
+    # The injected noise then has E||d phi||^2 = NW*k/w instead of (NW*k+4)/w -- 176 vs
+    # 180 here, so w keeps its meaning to within 2%.
     return torch.cat([waves.reshape(B, WAVE_LEN), sc], 1)
 
 
@@ -344,7 +350,8 @@ def metric_to_torch(metric, obs, device, correction=None):
     return m, o
 
 
-def apply_noise(x, log_w, m_t, o_t, mu_scale, plain_npe, raw_sigma, snr_db=None):
+def apply_noise(x, log_w, m_t, o_t, mu_scale, plain_npe, raw_sigma, snr_db=None,
+                clean_scalars=False):
     """Metric-consistent noise, or the plain-NPE isotropic alternative.
 
     The plain-NPE branch deliberately ignores the metric: the perturbation is the same
@@ -354,7 +361,7 @@ def apply_noise(x, log_w, m_t, o_t, mu_scale, plain_npe, raw_sigma, snr_db=None)
     amplitude, and one sigma in mmHg would swamp Pra while barely touching Pap.
     """
     if not plain_npe:
-        return noisy_obs(x, log_w, m_t, o_t, mu_scale)
+        return noisy_obs(x, log_w, m_t, o_t, mu_scale, clean_scalars=clean_scalars)
     if snr_db is not None:
         # The NPE+11dB form: noise_sd = this case's own within-beat sd for that channel,
         # over 10^(SNR/20). Done on the z-scored waves, which is exact -- the per-channel
@@ -690,6 +697,17 @@ def main():
                              "parametrization scales a layer by min(1, ceiling/sigma_1), "
                              "so a very large value (e.g. inf) is an exact no-op. Ignored "
                              "on --resume-dir, which keeps the source run's architecture.")
+    parser.add_argument("--clean-scalars", action="store_true",
+                        help="Noise only the waveforms; pass the 5 scalars through "
+                             "exactly. The metric still shapes the waveform noise. "
+                             "Motivation: the real-vs-sim residual is LARGEST on the "
+                             "scalars (0.668 vs 0.219 on waves), so the metric noises "
+                             "them hardest -- and MAP/SV/HR are precisely what makes "
+                             "Rap/Ras near-deterministic in the input. This tests "
+                             "whether that scalar residual is simulator misspecification "
+                             "(in which case clean scalars push the flow off its training "
+                             "support) or nearest-neighbour sparsity (in which case it "
+                             "should help).")
     parser.add_argument("--raw-noise-sigma", type=float, default=None,
                         help="Plain-NPE baseline: add isotropic N(0, sigma^2 I) to the "
                              "z-scored observation, every coordinate alike, with no "
@@ -865,6 +883,7 @@ def main():
                   "metric_from": args.metric_dir,
                   "flow_arch": args.flow_arch, "cond_mode": args.cond_mode,
                   "plain_npe": bool(plain_npe),
+                  "clean_scalars": bool(args.clean_scalars),
                   "raw_noise_sigma": args.raw_noise_sigma,
                   "raw_noise_snr_db": args.raw_noise_snr_db,
                   "phi_encoder": bool(args.phi_encoder),
@@ -1028,7 +1047,8 @@ def main():
                 vmu = (torch.ones(vx.shape[0], 1) if args.mu_scale_range else None)
                 val_pack.append((vth, apply_noise(vx, vlog_w, m_t, o_t, vmu,
                                                  plain_npe, args.raw_noise_sigma,
-                                                 args.raw_noise_snr_db), vlog_w))
+                                                 args.raw_noise_snr_db,
+                                                 args.clean_scalars), vlog_w))
             del vx
         if len(val_pack) > 1:
             log(f"validation NLL averaged over {len(val_pack)} noise realisations")
@@ -1271,7 +1291,8 @@ def main():
             mu_c = (mu_lo + (mu_hi - mu_lo) * torch.rand(x.shape[0], 1, device=device)
                     if args.mu_scale_range else None)
             x_noisy = apply_noise(x, log_w, m_t, o_t, mu_c, plain_npe,
-                                  args.raw_noise_sigma, args.raw_noise_snr_db)
+                                  args.raw_noise_sigma, args.raw_noise_snr_db,
+                                  args.clean_scalars)
             parts = []
             if use_enc:
                 parts.append(E(x_noisy))
