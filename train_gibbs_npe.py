@@ -697,6 +697,18 @@ def main():
                              "parametrization scales a layer by min(1, ceiling/sigma_1), "
                              "so a very large value (e.g. inf) is an exact no-op. Ignored "
                              "on --resume-dir, which keeps the source run's architecture.")
+    parser.add_argument("--phi-waves-only", action="store_true",
+                        help="phi carries the NW*k whitened WAVEFORM coefficients only; "
+                             "the 5 z-scored scalars are appended to the conditioner "
+                             "raw instead of going through the metric's 4-dim scalar "
+                             "block. Separates phi's two jobs -- the space the Gibbs "
+                             "likelihood acts on, and the features the flow conditions "
+                             "on. HR is in x but NOT in phi (Observables.raw returns 4 "
+                             "scalars: MAP, SBP, DBP, logSV), and it is correctly out of "
+                             "the metric since it is a known simulator input with no "
+                             "real-vs-sim residual -- but that also kept it out of the "
+                             "conditioner, and PVR/SVR need CO = SV*HR, so no phi arm "
+                             "could form them. Implies --clean-scalars.")
     parser.add_argument("--clean-scalars", action="store_true",
                         help="Noise only the waveforms; pass the 5 scalars through "
                              "exactly. The metric still shapes the waveform noise. "
@@ -748,6 +760,15 @@ def main():
         raise SystemExit("--no-noise / --raw-noise-sigma / --raw-noise-snr-db are "
                          "alternatives; pass at most one")
     plain_npe = any(_nf)
+    if args.phi_waves_only:
+        if args.cond_mode not in ("phi", "concat"):
+            raise SystemExit("--phi-waves-only only means anything when phi is in the "
+                             "conditioner; use --cond-mode phi or concat")
+        if args.phi_encoder:
+            raise SystemExit("--phi-waves-only and --phi-encoder both reshape phi; "
+                             "the CNN expects the full d_eff basis axis")
+        # Passing raw scalars that were just noised would defeat the purpose.
+        args.clean_scalars = True
     if plain_npe and args.w_cond == "film":
         raise SystemExit("--w-cond film needs an amortised w; drop it for the "
                          "plain-NPE arms")
@@ -884,6 +905,7 @@ def main():
                   "flow_arch": args.flow_arch, "cond_mode": args.cond_mode,
                   "plain_npe": bool(plain_npe),
                   "clean_scalars": bool(args.clean_scalars),
+                  "phi_waves_only": bool(args.phi_waves_only),
                   "raw_noise_sigma": args.raw_noise_sigma,
                   "raw_noise_snr_db": args.raw_noise_snr_db,
                   "phi_encoder": bool(args.phi_encoder),
@@ -922,8 +944,11 @@ def main():
     # film modulates the features in place, so nothing is appended for w
     w_cond_dim = (0 if (args.w_cond == "film" or plain_npe)
                   else (1 if args.flow_arch == "mdn" else W_EMBED_DIM))
+    # phi_waves_only: NW*k wave coefficients from phi, plus the 5 raw scalars appended.
+    # metric.d_eff is NW*k + 4, so this is d_eff - 4 + 5 = d_eff + 1.
     phi_dim = (args.phi_latent if (use_phi and args.phi_encoder) else
-               (metric.d_eff if use_phi else 0))
+               ((metric.d_eff - 4 + N_SCALARS if args.phi_waves_only else metric.d_eff)
+                if use_phi else 0))
     feature_dim = (args.latent_dim if use_enc else 0) + phi_dim
     mu_lo, mu_hi = (args.mu_scale_range if args.mu_scale_range else (1.0, 1.0))
     mu_cond_dim = 1 if args.mu_scale_range else 0
@@ -1068,7 +1093,12 @@ def main():
             parts.append(E(x_b))
         if use_phi:
             ph_b = phi_torch(x_b, m_t, o_t)
-            parts.append(Pe(ph_b) if Pe is not None else ph_b)
+            if args.phi_waves_only:
+                # wave coefficients from phi, the 5 raw z-scored scalars appended
+                parts.append(ph_b[:, :NW * m_t["k"]])
+                parts.append(x_b[:, WAVE_LEN:])
+            else:
+                parts.append(Pe(ph_b) if Pe is not None else ph_b)
         if plain_npe:
             extra = ([torch.full((x_b.shape[0], 1), float(mu_c), device=x_b.device)]
                      if args.mu_scale_range else [])
@@ -1299,7 +1329,11 @@ def main():
             if use_phi:
                 # not `ph`: that name is the epoch's phase in this loop
                 phi_x = phi_torch(x_noisy, m_t, o_t)
-                parts.append(Pe(phi_x) if Pe is not None else phi_x)
+                if args.phi_waves_only:
+                    parts.append(phi_x[:, :NW * m_t["k"]])
+                    parts.append(x_noisy[:, WAVE_LEN:])
+                else:
+                    parts.append(Pe(phi_x) if Pe is not None else phi_x)
             if plain_npe:
                 cond = torch.cat(parts + ([mu_c] if mu_c is not None else []), 1)
             elif args.w_cond == "film":
