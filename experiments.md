@@ -25,6 +25,47 @@ fit pool) changes the correction by `cos(mu_r) = 0.9998`, subspace overlap 0.954
 serve an exclusion that was never needed, and the `RandomState(0)` vs `default_rng(0)`
 mismatch between the fit scripts and `eval_pretrained_lofihifi` was its only consequence.
 
+## The correction builder, and a deployable Sigma_c
+
+**`build_correction.py` was lost and has been reconstructed** (`scripts/build_correction.py`,
+now in this repo rather than in an untracked `results/` or `outputs/` directory, which is
+how the original disappeared). The schema was recovered from the surviving
+`cor_r29_full_realpt.npz` and the rebuild verified against it: `mu_r` exact, `U` subspace
+overlap `1.000000`, `a` to rel err `0.0000`, `w` to `1e-4`.
+
+    Sigma_c = w * Cov(r) written as I + U diag(a) U^T
+    mu_r = mean(r);  U = top-k eigvecs of Cov(r - mu_r)
+    w    = 1 / mean(lam[k:])   so the bulk eigenvalues sit at 1
+    a    = w * lam[:k] - 1
+    w_trace = d_eff / trace(Cov)  -- carried for schema parity, read by nothing
+
+**The deployed rank-29 correction is oracle-fitted, and NN cannot replace it.** Measured in
+the correct metric (v2realcal, d_eff 156, rank 29) on the 8,832 benchmark-disjoint cases,
+subspace overlap against the theta-paired reference in T-perp:
+
+    estimator   ovl@8   ovl@16   ovl@29   cos vs ref   E in T-perp
+    paired      1.000   1.000    1.000       1.000        141.58
+    ot          0.729   0.696    0.780       0.595        103.04
+    moment      0.653   0.602    0.648         --            --
+    nn          0.414   0.485    0.596       0.420         46.47
+    random      0.182   0.257    0.360
+
+The hypothesis that would have rescued NN -- that its absorption is confined to the local
+tangent `T`, leaving `T-perp` (where the correction puts all its inflation) unbiased --
+is **false**: NN recovers 46.5 of the 141.6 T-perp energy, a 3x underestimate. OT recovers
+103.0 because an entropic coupling matches the two distributions instead of minimising each
+case's distance, so no case can be over-fitted to its closest bank member.
+
+**What transfers and what does not.** The MEAN is recoverable without theta almost exactly
+-- `||mu_r||^2` 8.617 (OT) against 8.718 (paired), ~1%. Only the covariance DIRECTIONS
+degrade. The oracle buys the shape of the residual, essentially nothing of its systematic
+offset.
+
+**Confound when comparing an OT arm to a paired arm.** OT recovers ~57% of the paired
+residual energy, so its self-consistent `w` comes out at 3.320 against 2.504. The two arms
+therefore carry different noise strengths at the same nominal tempering; read the
+comparison with that in mind rather than as a clean one-variable swap.
+
 ## Negative levers (do not re-try)
 
 **Oracle metric-shape refit.** Refitting `ell`/`s_wave`/`s_scal` on exact theta-paired
